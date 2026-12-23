@@ -1,0 +1,186 @@
+/// A clerk on a thread of its own, two more that wait for the network, and the bell between them.
+namespace bank.rig
+
+struct Job { ticket: u32, key: bank.Key, tag: Vec<u8> }
+
+/// What the threads share.
+pub struct Yard {
+    jobs: std.sync.Channel<Job>, answers: std.sync.Channel<bank.Answer>
+    /// Tickets called off.
+    off: Mutex<Vec<u32>>
+    bell: std.sync.Semaphore, stop: std.sync.Atomic<bool>
+    /// The longest turn and all of them, in nanoseconds.
+    longest: std.sync.Atomic<u64>, spent: std.sync.Atomic<u64>
+}
+
+/// What it came to. On the drawing thread: opening, each frame, which frames allocated. On the clerk's: its longest turn and all of them. Times in nanoseconds.
+///
+/// `control` is a plain loop of about a frame's length, timed after each: what is slow in both is the machine's doing.
+pub struct Cost { pub open: u64, pub frames: Vec<u64>, pub control: Vec<u64>, pub allocs: Vec<u64>, pub longest: u64, pub spent: u64 }
+
+layer Posted(y: view Yard): bank.Wire {
+    fn ask(ticket: u32, key: bank.Key, tag: [u8]) { let _ = y.jobs.try_send(Job { ticket, key, tag: tag.to_vec() }) }
+    fn cancel(ticket: u32) { y.off.with { mut v => v.push(ticket) } }
+}
+
+/// Opens a bank on the engine its caller provides, whose sections `path` finds on `127.0.0.1:port`, and calls `frame` a hundred and twenty times a second until it says it has done. Then it waits until
+/// all that was written is safe. Needs four threads.
+pub fn run<V: std.Portable + std.Storable>(port: u16, move rules: Vec<bank.Rules>, path: bank.Key -> str from {}, prepare: (bank.Key, [u8]) -> Option<V> from {}, frame: (mut bank.Desk<V>) -> bool) -> Cost needs { bank.Engine, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let opening = std.sys.Clock.now()
+    let (desk, till) = bank.open<V>()
+    let hand = std.sync.Channel.new<bank.Clerk<V>>(1)
+    let y = Yard {
+        jobs: std.sync.Channel.new<Job>(0), answers: std.sync.Channel.new<bank.Answer>(0), off: Mutex.new<Vec<u32>>([])
+        bell: std.sync.Semaphore.new(0), stop: std.sync.Atomic.new<bool>(false), longest: std.sync.Atomic.new<u64>(0), spent: std.sync.Atomic.new<u64>(0)
+    }
+    if hand.try_send(bank.Clerk.new<V>(move till, move rules)) is .Err(e) { match move e { .Full { item } => item.close(), .Closed { item } => item.close() } }
+    let cost = Cost { open: std.sys.Clock.now() - opening, frames: Vec.with_capacity<u64>(100000), control: Vec.with_capacity<u64>(100000), allocs: Vec.with_capacity<u64>(100000), longest: 0, spent: 0 }
+    scope {
+        let a = fork { y.turns(hand, prepare) }
+        let b = fork { y.fetch(port, path) }
+        let c = fork { y.fetch(port, path) }
+        let going = true
+        while going || desk.saved() < desk.written() {
+            let allocs = std.perf.heap_allocs()
+            let from = std.sys.Clock.now()
+            let wake = desk.turn(wall(), 4)
+            going = going && frame(mut desk)
+            if std.perf.heap_allocs() != allocs && cost.allocs.len() < 100000 { cost.allocs.push(cost.frames.len()) }
+            if wake { y.bell.release(1) }
+            let to = std.sys.Clock.now()
+            spin(4000)
+            if cost.frames.len() < 100000 {
+                cost.frames.push(to - from)
+                cost.control.push(std.sys.Clock.now() - to)
+            }
+            std.sys.Clock.sleep(std.time.nanos(8333333))
+        }
+        std.sync.Atomic.store(y.stop, true, .Release)
+        std.sync.Channel.close(y.jobs)
+        y.bell.release(1)
+        let _ = std.tasks.Task.join(move a)
+        let _ = std.tasks.Task.join(move b)
+        let _ = std.tasks.Task.join(move c)
+    }
+    cost.longest = std.sync.Atomic.load(y.longest, .Relaxed)
+    cost.spent = std.sync.Atomic.load(y.spent, .Relaxed)
+    desk.close()
+    let Yard { jobs, answers, off, .. } = move y
+    std.sync.Channel.close_drain(move hand) { move c => c.close() }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    let _ = Mutex.into_inner(move off)
+    cost
+}
+
+/// Some nanoseconds' work that touches no memory.
+fn spin(n: u64) {
+    let x: u64 = n
+    for i in 0..n { x = (x ^ i) >> 1 | 1 }
+    let _ = x.black_box()
+}
+fn seconds(ns: u64) -> f64 { ns.to_f64() / 1000000000.0 }
+fn wall() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1000000000.0 }
+
+/// The clerk's thread: turns until told to stop, asleep between them.
+fn Yard.turns<V: std.Portable + std.Storable>(y: Yard, hand: std.sync.Channel<bank.Clerk<V>>, prepare: (bank.Key, [u8]) -> Option<V>) needs { std.sys.Clock, bank.Engine } {
+    let taken = hand.try_recv()
+    if move taken is .Ok(c) {
+        provide { Posted(y) } {
+            loop {
+                let from = std.sys.Clock.now()
+                while y.bell.try_acquire_one() {}
+                loop { match y.answers.try_recv() { .Ok(a) => c.answer(move a, seconds(from), wall()), .Err(_) => break } }
+                let rest = c.turn(seconds(from), wall(), prepare)
+                let to = std.sys.Clock.now()
+                let _ = std.sync.Atomic.fetch_add(y.spent, to - from, .Relaxed)
+                if to - from > std.sync.Atomic.load(y.longest, .Relaxed) { std.sync.Atomic.store(y.longest, to - from, .Relaxed) }
+                if std.sync.Atomic.load(y.stop, .Acquire) && c.settled() { break }
+                let nap = std.f64.min(rest.due - seconds(to), 60.0)
+                if nap > 0.0 { let _ = y.bell.acquire_timeout(1, std.time.nanos((nap * 1000000000.0).to_u64() + 1)) }
+            }
+        }
+        if hand.try_send(move c) is .Err(e) { match move e { .Full { item } => item.close(), .Closed { item } => item.close() } }
+    }
+}
+
+/// A thread that waits for the network.
+fn Yard.fetch(y: Yard, port: u16, path: bank.Key -> str) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let job = y.jobs.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let rx = std.bytes.Bytes.new()
+        let a = try { if y.exchange(port, path(job.key), job, mut rx)? { reply(job.ticket, rx.view_of()) } else { bank.Answer { ticket: job.ticket, reply: .Failed } } } catch {
+            std.sys.IoError { .. } => bank.Answer { ticket: job.ticket, reply: .Offline }
+        }
+        let _ = y.answers.try_send(move a)
+        y.bell.release(1)
+    }
+}
+
+/// Sends the request and reads until the other side closes. False if it was called off or took too long.
+fn Yard.exchange(y: Yard, port: u16, path: str, job: Job, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if job.tag.len() > 0 {
+        tx.push_str("If-None-Match: ")
+        tx.push_bytes(job.tag)
+        tx.push_str("\r\n")
+    }
+    tx.push_str("\r\n")
+    std.sys.Net.send(fd, tx.view_of())?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let from = std.sys.Clock.now()
+    loop {
+        let n: Option<u64> = try { .Some(std.sys.Net.recv(fd, mut rx)?) } catch { std.sys.IoError { kind, .. } => if kind == .WouldBlock { .None } else { fail std.sys.io(kind, path) } }
+        if n is .Some(got) {
+            if got == 0 { return true }
+        } else {
+            let off = y.off.with { mut v => v.contains(job.ticket) }
+            if off || std.sync.Atomic.load(y.stop, .Acquire) || std.sys.Clock.now() - from > 15000000000 { return false }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+/// The value of a header, by its name in small letters.
+fn header(head: str, name: str) -> Option<str> {
+    for i in 0..head.len() {
+        // a name begins a line
+        if i > 0 && head.byte(i - 1) != '\n' || head.len() - i <= name.len() || head.byte(i + name.len()) != ':' { continue }
+        let same = true
+        for j in 0..name.len() { if std.text.ascii_lower(head.byte(i + j)) != name.byte(j) { same = false } }
+        if !same { continue }
+        let from = i + name.len() + 1
+        let to = from
+        while to < head.len() && head.byte(to) != '\r' { to += 1 }
+        let value = std.text.from_utf8(std.bytes.of_str(head).slice(from, to)) catch { std.Malformed { .. } => return .None }
+        return .Some(value.trim().clone())
+    }
+    .None
+}
+fn number(head: str, name: str) -> f64 {
+    let .Some(v) = header(head, name) else { return 0.0 }
+    std.num.parse_f64(v) catch { std.Malformed { .. } => 0.0 }
+}
+
+/// Reads an answer: its status, `X-Fresh-Seconds` and `X-Keep-Seconds`, `Retry-After`, `ETag`, and a body as long as it says.
+pub fn reply(ticket: u32, data: [u8]) -> bank.Answer {
+    let bad = bank.Answer { ticket, reply: .Failed }
+    let end: u64 = 0
+    while end + 4 <= data.len() && data[end..end + 4] != b"\r\n\r\n" { end += 1 }
+    if end + 4 > data.len() { return bad }
+    let head = std.text.from_utf8_slice(data[0..end]) catch { std.Malformed { .. } => return bad }
+    if head.len() < 12 || !head.is_char_boundary(9) || !head.is_char_boundary(12) { return bad }
+    let status = std.num.parse_u64(head[9..12]) catch { std.Malformed { .. } => return bad, std.Overflow { .. } => return bad }
+    let body = data[end + 4..data.len()]
+    let fresh = number(head, "x-fresh-seconds")
+    let keep = number(head, "x-keep-seconds")
+    if status == 304 { return bank.Answer { ticket, reply: .Same, fresh, keep } }
+    if status == 404 || status == 410 { return bank.Answer { ticket, reply: .Gone } }
+    // cut off part way
+    if status != 200 || number(head, "content-length") != body.len().to_f64() { return bank.Answer { ticket, reply: .Failed, wait: number(head, "retry-after") } }
+    let tag: Vec<u8> = if header(head, "etag") is .Some(t) { std.bytes.of_str(t) } else { [] }
+    bank.Answer { ticket, reply: .Came, fresh, keep, tag: move tag, bytes: body.to_vec() }
+}

@@ -1,0 +1,571 @@
+/// The clerk: joins the three parts, one turn at a time, on any thread but the one that draws. A turn saves what was written, does at most one thing that takes long, and
+/// says when the next is due. The time, the engine and the network are its host's.
+///
+/// Long because one turn is told here from its beginning to its end, and what it does in what order is what keeps the promises.
+namespace bank
+
+/// The network, as the store sees it. The host's own.
+pub service Wire {
+    /// Asks for a section. `tag` is what its source called the copy we have, or empty. The answer goes to `Clerk.answer`.
+    fn ask(ticket: u32, key: Key, tag: [u8]);
+    /// Nobody waits for it any more.
+    fn cancel(ticket: u32);
+}
+
+@derive(Copy, Eq)
+pub enum Reply { Came, Same, Failed, Offline, Gone }
+/// What a request came to. `fresh` and `keep` are seconds from now: how long it is new, and how long it may be kept. `wait` is how long the source asks to be left alone, and
+/// `tag` what it calls this version.
+pub struct Answer { pub ticket: u32, pub reply: Reply, pub fresh: f64 = 0.0, pub keep: f64 = 0.0, pub wait: f64 = 0.0, pub tag: Vec<u8> = [], pub bytes: Vec<u8> = [] }
+
+/// When the next turn is due, by the same clock as `now`; and whether the UI has something to take in.
+@derive(Copy)
+pub struct Rest { pub due: f64, pub rang: bool }
+
+/// Something wanted now, since when, and whether the engine has been asked for it.
+@derive(Copy)
+struct Need { word: u64, why: bank.fetcher.Why, since: f64, looked: bool }
+/// Something the UI has, or has been told to give back.
+@derive(Copy)
+struct Hand { word: u64, fresh: f64, until: f64, last: f64, leaving: bool }
+/// Bytes to be made ready: from the network, or from the engine; and whether they are to be kept once they have been handed over.
+struct Come { word: u64, kept: Kept, wired: bool, keep: bool }
+/// Where what was wanted last is kept, to begin with next time.
+const LAST: Key = Key { collection: 65534, section: 0 }
+
+/// An open section is asked about no more often than this, whatever its source says.
+const PACE: f64 = 10.0
+/// How long the wants must stand before they are written down, and anything is tidied.
+const QUIET: f64 = 1.0
+const DAY: f64 = 86400.0
+
+pub linear struct Clerk<V> {
+    till: Till<V>, rules: Vec<Rules>
+    /// What the engine last refused, and why: for a host to tell whoever looks after the app.
+    pub refused: str = ""
+    fetcher: bank.fetcher.Fetcher = bank.fetcher.Fetcher {}
+    /// What guesses may cost, in bytes. A host sets 0 while a connection is paid for or power is low: what is touched still comes.
+    pub budget: u64 = bank.guesser.BUDGET
+    sizes: Vec<u64>
+    wants: Wants, needs: Vec<Need> = [], hands: Vec<Hand> = [], come: Vec<Come> = [], keeping: Vec<(Key, Kept)> = []
+    /// Envelopes that found the line full, in order; and what the UI was last told is wrong.
+    rolls: Vec<Roll> = []
+    late: Vec<u64> = [], told: Vec<(u64, Trouble)> = []
+    /// Writes not yet on disk; the last taken in; the pages the UI has that lack a saved one; and after a failure, when to try the engine again.
+    writes: Vec<Write> = [], number: u64 = 0, behind: Vec<u64> = [], news: Vec<u64> = [], again: f64 = 0.0, tries: u32 = 0
+    /// The least time between two saves, in seconds: the most typing a kill can take. It grows with what the last one weighed, so that a long note isn't written whole twice a second
+    /// (`lull`). A change after a quiet moment is saved at once. A host about to be stopped sets 0, and nothing waits.
+    pub pace: f64 = 0.5, last: f64 = -1.0e18, weight: u64 = 0
+    begun: bool = false, steady: f64 = 0.0, noted: bool = true, tidied: f64 = 0.0
+    /// Once a day: which collection's answers are being counted, how far, and what is to go.
+    counting: u64 = 0, step: u64 = 0, holdings: Vec<Holding> = [], going: Vec<Key> = []
+}
+
+/// `rules[i]` are collection `i`'s. No file is touched yet.
+pub fn Clerk.new<V>(move till: Till<V>, move rules: Vec<Rules>) -> Clerk<V> {
+    fits(rules.fold(0u64) { n, r => n + r.hold })
+    let sizes: Vec<u64> = [bank.guesser.UNKNOWN for _ in rules]
+    Clerk<V> { till: move till, rules: move rules, sizes: move sizes, wants: Wants.none() }
+}
+fn fits(held: u64) requires held <= SLOTS {}
+
+fn Clerk.rule<V>(c: Clerk<V>, word: u64) -> Rules { c.rules[Key.of(word).collection.to_u64()] }
+fn Clerk.hand<V>(c: Clerk<V>, word: u64) -> Option<u64> { c.hands.find_index { h => h.word == word } }
+fn Clerk.need<V>(c: Clerk<V>, word: u64) -> Option<u64> { c.needs.find_index { n => n.word == word } }
+
+/// One turn. `now` only goes forward and `wall` is the time of day, both in seconds. `prepare` is the app's own step, from a section's bytes to what the UI draws.
+pub fn Clerk.turn<V: std.Portable + std.Storable>(mut c: Clerk<V>, now: f64, wall: f64, prepare: (Key, [u8]) -> Option<V>) -> Rest needs { Engine, Wire } {
+    let rang = c.flush()
+    c.take_back()
+    c.hear(now)
+    if c.save(now, wall) { rang = true }
+    if c.republish(now) { rang = true }
+    for word in std.mem.take<Vec<u64>>(mut c.news) {
+        if c.hand(word) is .Some(i) { if c.send(Envelope<V> { word: .Same, key: word, fresh: c.hands[i].fresh, through: 0, goods: .None }) { rang = true } }
+    }
+    let busy = false
+    let wants: Vec<bank.fetcher.Want> = []
+    let spent: u64 = 0
+    // the store's room is given out in the order things are wanted
+    let room: Vec<u64> = [r.hold for r in c.rules]
+    for i in 0..c.needs.len() {
+        let n = c.needs[i]
+        let rule = c.rule(n.word)
+        let at = Key.of(n.word).collection.to_u64()
+        if rule.list || room[at] == 0 || wall >= rule.until { continue }
+        room[at] -= 1
+        let ready = c.come.find_index { x => x.word == n.word }
+        if ready is .Some(j) {
+            if busy || c.late.len() > 0 { continue }
+            // with no room yet, the UI rings when it has given something back
+            rang = true
+            if c.make_room(n.word) {
+                busy = true
+                let _ = c.make(j, now, wall, prepare)
+            }
+            continue
+        }
+        if c.hand(n.word) is .Some(h) {
+            // an old one is asked about when it is looked at
+            if !rule.records && n.why == .Watched && wall >= c.hands[h].fresh { wants.push(bank.fetcher.Want { word: n.word, why: n.why, since: n.since }) }
+            continue
+        }
+        if n.looked {
+            let size = c.sizes[at]
+            if n.why == .Guessed {
+                if spent + size > c.budget { continue }
+                spent += size
+            }
+            wants.push(bank.fetcher.Want { word: n.word, why: n.why, since: n.since })
+        } else if !busy && (!rule.records || now >= c.again && c.late.len() == 0) {
+            if rule.records {
+                rang = true
+                if c.make_room(n.word) {
+                    busy = true
+                    if c.page(n.word, now) { c.hold(n.word, NEVER, NEVER, now) }
+                }
+            } else {
+                busy = true
+                c.needs[i].looked = true
+                c.look(n.word, rule, wall)
+            }
+        }
+    }
+    // held longer than allowed; and one that is only for now, once nobody wants it
+    for i in 0..c.hands.len() {
+        let h = c.hands[i]
+        if wall >= c.rule(h.word).until || wall >= h.until && c.need(h.word) is .None { if c.recall(i) { rang = true } }
+    }
+    let acts: Vec<bank.fetcher.Act> = []
+    let due = c.fetcher.step(wants, c.rules, now, mut acts)
+    for a in acts {
+        match a {
+            .Cancel { ticket } => Wire.cancel(ticket)
+            .Ask { word, ticket } => {
+                let tag: Vec<u8> = []
+                if c.hand(word) is .Some(_) { if c.get(Key.of(word)) is .Some(x) { tag = x.tag.clone() } }
+                Wire.ask(ticket, Key.of(word), tag)
+            }
+        }
+    }
+    if c.tell() { rang = true }
+    if !busy { busy = c.idle(now, wall) }
+    if busy { return Rest { due: now, rang } }
+    if c.writes.len() + c.behind.len() > 0 || c.again > now { due = std.f64.min(due, std.f64.max(now, std.f64.max(c.again, if c.writes.len() > 0 { c.last + c.lull() } else { now }))) }
+    // when `idle` will next do anything: due any sooner, it would be asked again and again for nothing
+    let calm = std.f64.max(c.again, c.last + c.lull() + QUIET)
+    if !c.noted { due = std.f64.min(due, std.f64.max(c.steady + QUIET, calm)) }
+    if now < calm { due = std.f64.min(due, calm) }
+    for h in c.hands {
+        let until = std.f64.min(c.rule(h.word).until, if c.need(h.word) is .Some(_) { h.fresh } else { h.until })
+        if until > wall { due = std.f64.min(due, now + until - wall) }
+    }
+    Rest { due, rang }
+}
+
+// ---------- what comes from the UI ----------
+
+/// Frees what has come back.
+fn Clerk.take_back<V: std.Portable + std.Storable>(mut c: Clerk<V>) {
+    loop {
+        let handle = c.till.back.take()
+        if handle == 0 { break }
+        let .Some(e) = std.hot.try_box_into_inner<Envelope<V>>(handle) else { continue }
+        if e.word == .Back {
+            c.hands.retain { h => h.word != e.key }
+            // wanted again, it is on disk
+            if c.need(e.key) is .Some(i) { c.needs[i].looked = false }
+        }
+    }
+}
+
+fn Clerk.hear<V>(mut c: Clerk<V>, now: f64) needs { Engine } {
+    loop {
+        let handle = c.till.up.take()
+        if handle == 0 { break }
+        if move std.hot.try_box_into_inner<Vec<Write>>(handle) is .Some(some) { for w in move some {
+            c.number = w.number
+            for i in 0..c.rolls.len() { if c.rolls[i].step > 0 && c.rolls[i].of.contains(w.key.collection) { c.rolls[i].heard.push(w.clone()) } }
+            c.writes.push(move w)
+        } }
+    }
+    c.till.wants.swap()
+    let news = false
+    if std.hot.try_box_take<Wants>(c.till.wants.mine) is .Some(w) {
+        let box = move w
+        if box.serial > c.wants.serial {
+            c.wants = std.mem.replace<Wants>(mut box, std.mem.replace<Wants>(mut c.wants, Wants { serial: 0, watched: [], openings: [], w: 0.0, h: 0.0, asks: [], fit: 0 }))
+            news = true
+        }
+        std.hot.box_put<Wants>(c.till.wants.mine, move box)
+    }
+    if !c.begun && !news {
+        // the UI hasn't said yet: begin with what it wanted last
+        if c.get(LAST) is .Some(x) {
+            c.tidied = x.last
+            for i in 0..x.bytes.len() / 8 { c.wants.watched.push(std.bytes.load_u64_le(x.bytes, i * 8)) }
+        }
+        news = true
+    }
+    c.begun = true
+    if news { c.weigh(now) }
+}
+
+/// What is wanted, in order: what a finger is down on, what is watched, and then guesses. What was wanted already has been since it was.
+fn Clerk.weigh<V>(mut c: Clerk<V>, now: f64) {
+    let was = std.mem.take<Vec<Need>>(mut c.needs)
+    let guesses: Vec<u64> = []
+    bank.guesser.guess(c.wants, c.sizes, c.budget, mut guesses)
+    let all: Vec<(u64, bank.fetcher.Why)> = []
+    for o in c.wants.openings { if o.touch == .Down { all.push((o.key.word(), .Touched)) } }
+    for w in c.wants.watched { all.push((w, .Watched)) }
+    for g in guesses { if c.rule(g).guess { all.push((g, .Guessed)) } }
+    for a in all {
+        // a collection nobody opened is nobody's
+        if a.0 < SECTIONS || Key.of(a.0).collection.to_u64() >= c.rules.len() || c.need(a.0) is .Some(_) { continue }
+        let n = Need { word: a.0, why: a.1, since: now, looked: false }
+        for w in was { if w.word == a.0 { n = Need { why: a.1, ..w } } }
+        c.needs.push(n)
+    }
+    for i in 0..c.hands.len() { if c.need(c.hands[i].word) is .Some(_) { c.hands[i].last = now } }
+    let wanted: Vec<u64> = [n.word for n in c.needs]
+    c.come.retain { x => wanted.contains(x.word) }
+    c.steady = now
+    c.noted = false
+}
+
+// ---------- records ----------
+
+/// The engine refused: it is left alone for 1, 2, 4 … 32 seconds.
+fn Clerk.trip<V>(mut c: Clerk<V>, why: str, now: f64) -> bool {
+    c.refused = why.clone()
+    c.tries = std.num.min<u32>(c.tries, 5) + 1
+    c.again = now + (1u32 << c.tries - 1).to_f64()
+    false
+}
+
+/// The most that is written of what is changed again and again, in bytes a second, and the longest pause that may cost.
+const FLOW: f64 = 40960.0
+const LULL: f64 = 5.0
+fn Clerk.lull<V>(c: Clerk<V>) -> f64 { if c.pace == 0.0 { 0.0 } else { std.f64.max(c.pace, std.f64.min(LULL, c.weight.to_f64() / FLOW)) } }
+
+/// Saves all that waits, in one go.
+fn Clerk.save<V: std.Portable + std.Storable>(mut c: Clerk<V>, now: f64, wall: f64) -> bool needs { Engine } {
+    if c.writes.len() == 0 || now < std.f64.max(c.again, c.last + c.lull()) { return false }
+    // of several changes to one record only the last is written
+    let seen = Set.new<(Key, Id)>()
+    let last: Set<u64> = Set.new<u64>()
+    for i in 0..c.writes.len() { if seen.insert((c.writes[c.writes.len() - 1 - i].key, c.writes[c.writes.len() - 1 - i].id)) { let _ = last.insert(c.writes[c.writes.len() - 1 - i].number) } }
+    c.writes.retain { w => last.contains(w.number) }
+    Engine.save(c.writes) catch { Refused { why, full } => {
+        return c.trip(why, now) || c.send(Envelope<V> { word: .Stuck(full), key: 0, fresh: 0.0, through: 0, goods: .None })
+    } }
+    c.tries = 0
+    c.again = 0.0
+    c.last = now
+    c.weight = c.writes.fold(0u64) { n, w => n + (if w.body is .Some(b) { b.len() } else { 0 }) }
+    for w in c.writes { if !c.behind.contains(w.key.word()) { c.behind.push(w.key.word()) } }
+    let through = c.writes[c.writes.len() - 1].number
+    c.writes.clear()
+    c.send(Envelope<V> { word: .Saved, key: 0, fresh: 0.0, through, goods: .None })
+}
+
+/// Sends the UI the pages it has that lack a saved change.
+fn Clerk.republish<V: std.Portable + std.Storable>(mut c: Clerk<V>, now: f64) -> bool needs { Engine } {
+    if c.behind.len() == 0 || now < c.again { return false }
+    let rang = false
+    for word in std.mem.take<Vec<u64>>(mut c.behind) {
+        let .Some(h) = c.hand(word) else { continue }
+        if c.hands[h].leaving { continue }
+        if c.page(word, now) { rang = true } else { c.behind.push(word) }
+    }
+    rang
+}
+
+/// Reads a page and sends it, with what the engine hasn't taken yet.
+fn Clerk.page<V: std.Portable + std.Storable>(mut c: Clerk<V>, word: u64, now: f64) -> bool needs { Engine } {
+    let page = Engine.records(Key.of(word)) catch { Refused { why, .. } => return c.trip(why, now) }
+    // room for changes made while it is on its way, so that a frame needn't make any
+    page.records.reserve(16)
+    for w in c.writes { if w.key.word() == word { page.set(w.id, w.body.clone()) } }
+    let through = c.number
+    c.send(Envelope<V> { word: .Here, key: word, fresh: NEVER, through, goods: .Some(.Records(move page)) })
+}
+
+// ---------- what the UI has ----------
+
+fn Clerk.send<V: std.Portable + std.Storable>(mut c: Clerk<V>, move e: Envelope<V>) -> bool {
+    match std.hot.try_box_new_shared<Envelope<V>>(move e) {
+        .Ok(handle) => {
+            if c.late.len() > 0 || !c.till.down.put(handle) { c.late.push(handle) }
+            true
+        }
+        .Err(_) => false
+    }
+}
+fn Clerk.flush<V>(mut c: Clerk<V>) -> bool {
+    let n: u64 = 0
+    while n < c.late.len() && c.till.down.put(c.late[n]) { n += 1 }
+    if n > 0 { c.late = c.late.view_of()[n..c.late.len()].to_vec() }
+    n > 0
+}
+fn Clerk.hold<V>(mut c: Clerk<V>, word: u64, fresh: f64, until: f64, now: f64) {
+    c.hands.retain { h => h.word != word }
+    c.hands.push(Hand { word, fresh, until, last: now, leaving: false })
+}
+fn Clerk.recall<V: std.Portable + std.Storable>(mut c: Clerk<V>, i: u64) -> bool {
+    if c.hands[i].leaving { return false }
+    c.hands[i].leaving = true
+    let word = c.hands[i].word
+    c.send(Envelope<V> { word: .Back, key: word, fresh: 0.0, through: 0, goods: .None })
+}
+/// Whether there is room for one more of a section's collection. If not, what was needed longest ago is asked back, and there will be.
+fn Clerk.make_room<V: std.Portable + std.Storable>(mut c: Clerk<V>, word: u64) -> bool {
+    let of = Key.of(word).collection
+    let n: u64 = 0
+    let leaving = false
+    let old: Option<u64> = .None
+    for i in 0..c.hands.len() {
+        let h = c.hands[i]
+        if h.word == word || Key.of(h.word).collection != of { continue }
+        n += 1
+        if h.leaving { leaving = true }
+        if h.leaving || c.near(h.word) { continue }
+        if old is .Some(o) { if c.hands[o].last <= h.last { continue } }
+        old = .Some(i)
+    }
+    if n < c.rule(word).hold { return true }
+    if !leaving { if old is .Some(o) { let _ = c.recall(o) } }
+    false
+}
+/// Whether something is among the first of its collection wanted, as many as may be held.
+fn Clerk.near<V>(c: Clerk<V>, word: u64) -> bool {
+    let n: u64 = 0
+    for x in c.needs {
+        if x.word == word { return n < c.rule(word).hold }
+        if Key.of(x.word).collection == Key.of(word).collection { n += 1 }
+    }
+    false
+}
+
+// Answers can be had again, so an engine that refuses one costs a request and no more. One still to be kept is as good as kept.
+fn Clerk.get<V>(mut c: Clerk<V>, k: Key) -> Option<Kept> needs { Engine } {
+    for x in c.keeping { if x.0 == k { return .Some(x.1.clone()) } }
+    Engine.get(k) catch { Refused { why, .. } => {
+        c.refused = why
+        .None
+    } }
+}
+fn Clerk.keep<V>(mut c: Clerk<V>, k: Key, move x: Kept) {
+    c.keeping.retain { y => y.0 != k }
+    c.keeping.push((k, move x))
+}
+fn Clerk.let_go<V>(mut c: Clerk<V>, collection: u32, section: Option<u64>) needs { Engine } {
+    c.keeping.retain { y => y.0.collection != collection || (if section is .Some(n) { y.0.section != n } else { false }) }
+    Engine.let_go(collection, section) catch { Refused { why, .. } => c.refused = why }
+}
+/// Whether to keep the first that waits: once all that is wanted is here, or too many wait. A disk can take seconds, and nothing else is done meanwhile.
+fn Clerk.keeps<V>(c: Clerk<V>) -> bool { c.keeping.len() > 4 || c.keeping.len() > 0 && c.needs.all { n => c.hand(n.word) is .Some(_) } }
+
+/// Asks the engine for an answer kept before.
+fn Clerk.look<V>(mut c: Clerk<V>, word: u64, rule: Rules, wall: f64) needs { Engine } {
+    let k = Key.of(word)
+    let .Some(found) = c.get(k) else { return }
+    let kept = move found
+    if kept.form != rule.form || wall >= kept.until { return c.let_go(k.collection, .Some(k.section)) }
+    // when it was last needed is written down once a day
+    let keep = wall > kept.last + DAY && rule.keep
+    if keep { kept.last = wall }
+    c.come.push(Come { word, kept: move kept, wired: false, keep })
+}
+
+/// Makes a section ready and hands it over.
+fn Clerk.make<V: std.Portable + std.Storable>(mut c: Clerk<V>, j: u64, now: f64, wall: f64, prepare: (Key, [u8]) -> Option<V>) -> bool needs { Engine } {
+    let x = c.come.swap_remove(j) catch { std.NotFound { .. } => return false }
+    let made = prepare(Key.of(x.word), x.kept.bytes)
+    if move made is .Some(v) {
+        // what has changed isn't swapped under whoever is reading it. It is kept, and what they have goes when they do: the next opening finds the new
+        let reading = if c.need(x.word) is .Some(i) { c.needs[i].why == .Watched } else { false }
+        if c.hand(x.word) is .Some(i) { if reading && x.keep && x.kept.until > wall {
+            c.hands[i].fresh = x.kept.fresh
+            c.hands[i].until = 0.0
+            c.keep(Key.of(x.word), x.kept.clone())
+            return true
+        } }
+        let sent = c.send(Envelope<V> { word: .Here, key: x.word, fresh: x.kept.fresh, through: 0, goods: .Some(.Made(move v)) })
+        if sent { c.hold(x.word, x.kept.fresh, x.kept.until, now) }
+        // handed over first: nobody waits for it to be kept
+        if x.keep && x.kept.until > wall { c.keep(Key.of(x.word), x.kept.clone()) }
+        return sent
+    }
+    // from the disk it is as if it weren't there; from the network, a failure
+    if x.wired { c.fetcher.fret(x.word, .Unreadable, 0.0, now) } else { c.let_go(Key.of(x.word).collection, .Some(Key.of(x.word).section)) }
+    false
+}
+
+/// Tells the UI why something it wants isn't here, once, and that it is no longer so.
+fn Clerk.tell<V: std.Portable + std.Storable>(mut c: Clerk<V>) -> bool {
+    let rang = false
+    let told: Vec<(u64, Trouble)> = []
+    let was = std.mem.take<Vec<(u64, Trouble)>>(mut c.told)
+    for i in 0..c.needs.len() {
+        let word = c.needs[i].word
+        if c.hand(word) is .Some(_) { continue }
+        let known: Option<Trouble> = .None
+        for w in was { if w.0 == word { known = .Some(w.1) } }
+        let is = if c.rule(word).records && c.tries > 1 { Option.Some(Trouble.Disk) } else { c.fetcher.trouble(word) }
+        if is != known { if c.send(Envelope<V> { word: .Not(is), key: word, fresh: 0.0, through: 0, goods: .None }) { rang = true } }
+        if is is .Some(t) { told.push((word, t)) }
+    }
+    c.told = move told
+    rang
+}
+
+// ---------- what comes from the network ----------
+
+/// A request has been answered. One nobody waits for is thrown away.
+pub fn Clerk.answer<V>(mut c: Clerk<V>, move a: Answer, now: f64, wall: f64) needs { Engine } {
+    let .Some(word) = c.fetcher.answered(a.ticket) else { return }
+    let rule = c.rule(word)
+    if wall >= rule.until { return }
+    let trouble: Option<Trouble> = match a.reply { .Came | .Same => .None, .Failed => .Some(.Failed), .Offline => .Some(.Offline), .Gone => .Some(.Gone) }
+    if trouble is .Some(t) {
+        // whatever it is, what is kept stays: only a rule withdraws
+        return c.fetcher.fret(word, t, a.wait, now)
+    }
+    let have: Option<Kept> = if c.hand(word) is .Some(_) { c.get(Key.of(word)) } else { .None }
+    let same = a.reply == .Same || (if have is .Some(h) { h.bytes == a.bytes } else { false })
+    let Answer { fresh, keep, tag, bytes, .. } = move a
+    // one that may not be kept may still be held while it is wanted
+    let x = Kept { fresh: wall + std.f64.min(std.f64.max(fresh, PACE), rule.check), until: if keep > 0.0 { wall + keep } else { 0.0 }, last: wall, tag: move tag, form: rule.form, bytes: move bytes }
+    c.fetcher.good(word)
+    if same {
+        let .Some(h) = have else { return }
+        let .Some(i) = c.hand(word) else { return }
+        if x.tag.len() == 0 { x.tag = h.tag.clone() }
+        x.bytes = h.bytes.clone()
+        c.hands[i].fresh = x.fresh
+        c.hands[i].until = x.until
+        c.news.push(word)
+        return c.keep(Key.of(word), x)
+    }
+    let at = Key.of(word).collection.to_u64()
+    c.sizes[at] = (c.sizes[at] * 3 + x.bytes.len()) / 4 + 1
+    c.come.retain { y => y.word != word }
+    c.come.push(Come { word, kept: move x, wired: true, keep: rule.keep })
+}
+
+pub fn Clerk.online<V>(mut c: Clerk<V>) { c.fetcher.online() }
+/// The device's files can be read again, as after its first unlock: what the engine refused is tried now, not when its pause is over.
+pub fn Clerk.unlocked<V>(mut c: Clerk<V>) {
+    c.again = 0.0
+    for i in 0..c.needs.len() { c.needs[i].looked = false }
+}
+
+/// The engine has something new of a collection. What is wanted and isn't here is looked for again; what the UI has goes once nobody wants it, and the next opening finds the new.
+pub fn Clerk.changed<V>(mut c: Clerk<V>, collection: u32) {
+    for i in 0..c.needs.len() { if Key.of(c.needs[i].word).collection == collection { c.needs[i].looked = false } }
+    for i in 0..c.hands.len() { if Key.of(c.hands[i].word).collection == collection { c.hands[i].until = 0.0 } }
+}
+
+/// New rules for a collection. With `until` past it is withdrawn: what the UI has of it is asked back with the next turn, and its files go now.
+pub fn Clerk.rules_are<V>(mut c: Clerk<V>, collection: u32, r: Rules, wall: f64) needs { Engine } {
+    c.rules[collection.to_u64()] = r
+    if wall < r.until || r.records { return }
+    c.come.retain { x => Key.of(x.word).collection != collection }
+    c.changed(collection)
+    c.let_go(collection, .None)
+}
+
+// ---------- when there is time ----------
+
+/// One step of what can wait. Says whether there is more.
+fn Clerk.idle<V>(mut c: Clerk<V>, now: f64, wall: f64) -> bool needs { Engine } {
+    if c.keeps() {
+        let x = c.keeping.remove(0) catch { std.NotFound { .. } => return false }
+        Engine.keep(x.0, x.1) catch { Refused { why, .. } => c.refused = why }
+        return true
+    }
+    if now < c.again { return false }
+    // while changes keep coming the journal is left to grow: folded after each, a long note would be written twice
+    if now < c.last + c.lull() + QUIET { return false }
+    if Engine.upkeep() catch { Refused { why, .. } => c.trip(why, now) } { return true }
+    if now < c.steady + QUIET { return false }
+    if !c.noted {
+        c.noted = true
+        let b = std.bytes.Bytes.new()
+        for n in c.needs { if n.why == .Watched { b.push_u64_le(n.word) } }
+        c.keep(LAST, Kept { fresh: 0.0, until: NEVER, last: c.tidied, tag: [], form: 0, bytes: std.bytes.Bytes.into_vec(move b) })
+        return true
+    }
+    // once a day each collection's answers are counted; what has run out goes, and then what was needed longest ago, until the rest fits
+    if wall >= c.tidied && wall < c.tidied + DAY || c.needs.len() == 0 { return false }
+    if c.going.len() > 0 {
+        for _ in 0..std.num.min<u64>(c.going.len(), 32) {
+            let k = c.going[c.going.len() - 1]
+            c.going.truncate(c.going.len() - 1)
+            c.let_go(k.collection, .Some(k.section))
+        }
+        return true
+    }
+    if c.counting == c.rules.len() {
+        c.counting = 0
+        c.tidied = wall
+        c.noted = false
+        return true
+    }
+    let rule = c.rules[c.counting]
+    let some: Option<Vec<Holding>> = if rule.records { .None } else { Engine.held(c.counting.to_u32(), c.step) catch { Refused { why, .. } => return c.trip(why, now) } }
+    c.step += 1
+    if move some is .Some(more) {
+        for h in more { c.holdings.push(h) }
+        return true
+    }
+    let all = std.mem.take<Vec<Holding>>(mut c.holdings)
+    // the longest unneeded last, where they are taken from
+    all.sort_by { (a: Holding, b: Holding) -> std.Ordering => if a.last > b.last { .Less } else if a.last < b.last { .Greater } else { .Equal } }
+    let bytes: u64 = 0
+    for h in all {
+        bytes += h.bytes
+        if bytes > rule.room || wall >= h.until || wall >= rule.until { c.going.push(h.key) }
+    }
+    c.counting += 1
+    c.step = 0
+    true
+}
+
+/// Whether every write that has reached this side is safe.
+pub fn Clerk.settled<V>(c: Clerk<V>) -> bool { c.writes.len() == 0 }
+
+/// Ends it, once the desk has been closed. What wasn't saved is lost.
+pub fn Clerk.close<V: std.Portable + std.Storable>(move c: Clerk<V>) {
+    let Clerk { till, late, .. } = move c
+    for h in late { let _ = std.hot.try_box_drop<Envelope<V>>(h) }
+    till.close()
+}
+
+/// Why a key is as it is, in a line of plain words.
+pub fn Clerk.explain<V>(c: Clerk<V>, k: Key, now: f64, wall: f64) -> str {
+    let word = k.word()
+    let rule = c.rule(word)
+    let wanted = if c.need(word) is .Some(i) {
+        let for_ = bank.fetcher.tenths(now - c.needs[i].since)
+        match c.needs[i].why { .Touched => "a finger is down on it", .Watched => "watched for $for_ s", .Guessed => "guessed at $for_ s ago" }
+    } else {
+        let n: u64 = 0
+        let here = false
+        for o in c.wants.openings {
+            if o.key.collection == k.collection { n += 1 }
+            here = here || o.key == k
+        }
+        let size = c.sizes[k.collection.to_u64()]
+        if !here { "nobody wants it" } else if c.budget == 0 || !rule.guess { "could be opened, but guessing is off" } else { "could be opened, but one of $n at $size bytes each is too dear a guess, or it is out of view" }
+    }
+    let state = if wall >= rule.until { "withdrawn" } else if c.hand(word) is .Some(i) {
+        let h = c.hands[i]
+        if h.leaving { "asked back from the UI" } else if rule.records { "here" } else if wall < h.fresh { "here, new for ${bank.fetcher.tenths(h.fresh - wall)} s more" } else { "here but old; ${c.fetcher.explain(word, now)}" }
+    } else if c.need(word) is .Some(i) {
+        if !c.near(word) { "not here: more is wanted of its collection than the ${rule.hold} that may be held" } else if !c.needs[i].looked { "not here; the engine is still to be asked" } else { "not here; ${c.fetcher.explain(word, now)}" }
+    } else { "not here" }
+    "${k.collection}/${k.section}: $state; $wanted"
+}

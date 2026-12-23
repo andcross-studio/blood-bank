@@ -1,0 +1,357 @@
+/// An engine of plain files, for one process, in a folder of its own: `bank.files`, in the one it is given.
+///
+///   log                    a journal of the latest changes
+///   pages/<c>/<xx>/<n>     a section of records, as of when the journal was last folded into it
+///   kept/<c>/<xx>/<n>      an answer from the network
+///   aside/                 files that couldn't be read
+///
+/// A change is safe once it is flushed to the journal. When there is time the journal is folded into the pages, each written beside the old one and renamed over it. **The journal is
+/// replayed whole and in order**, so over a page that has some of it already it comes to the same: a crash at any point costs nothing. Nothing is read until it is wanted, and then
+/// the journal, which folding keeps short, and one file. Every file ends in a checksum. A change to how anything here is written raises `FORMAT`; a later one's files are left alone.
+namespace bank.files
+
+fn no<T>(what: str, name: str, e: std.sys.IoError) -> T fails { bank.Refused } { fail bank.Refused { why: "$what $name: ${e.kind.message()}", full: e.kind == .Other { code: std.os.ENOSPC } } }
+
+// ---------- how things are written ----------
+
+const FORMAT: u32 = 1
+const LOG: u64 = 0x31474f4c444f4c42
+const PAGE: u64 = 0x3145474150444c42
+const KEPT: u64 = 0x3154504b444c4c42
+const ENTRY: u32 = 0x59525445
+
+fn sum(data: [u8]) -> u64 { std.hash.xxh64(data, 5) }
+
+/// A place in some bytes. Past their end, everything read is 0 and `ok` is false from then on: a damaged file is an answer, never a trap.
+@derive(Copy)
+struct Reader { at: u64 = 0, ok: bool = true }
+fn Reader.take(mut r: Reader, d: [u8], n: u64) -> bool {
+    r.ok = r.ok && n <= d.len() && r.at <= d.len() - n
+    if r.ok { r.at += n }
+    r.ok
+}
+fn Reader.u32(mut r: Reader, d: [u8]) -> u32 { if r.take(d, 4) { std.bytes.load_u32_le(d, r.at - 4) } else { 0 } }
+fn Reader.u64(mut r: Reader, d: [u8]) -> u64 { if r.take(d, 8) { std.bytes.load_u64_le(d, r.at - 8) } else { 0 } }
+fn Reader.time(mut r: Reader, d: [u8]) -> f64 { std.f64.from_bits(r.u64(d)) }
+fn Reader.bytes(mut r: Reader, d: [u8]) -> Vec<u8> {
+    let n = r.u32(d).to_u64()
+    if r.take(d, n) { d[r.at - n..r.at].to_vec() } else { [] }
+}
+fn push_bytes(mut b: std.bytes.Bytes, x: [u8]) {
+    b.push_u32_le(x.len().to_u32())
+    b.push_bytes(x)
+}
+/// A file begins with its kind, the format and whose it is, and ends with the sum of all before.
+fn begin(kind: u64, key: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(kind)
+    b.push_u32_le(FORMAT)
+    b.push_u64_le(key)
+    b
+}
+fn seal(mut b: std.bytes.Bytes) { b.push_u64_le(sum(b.view_of())) }
+/// What a sealed file holds, if it is whole, of this kind, and this key's.
+fn unseal(data: [u8], kind: u64, key: u64) -> Option<[u8]> {
+    if data.len() < 28 || std.bytes.load_u64_le(data, 0) != kind || std.bytes.load_u32_le(data, 8) != FORMAT || std.bytes.load_u64_le(data, 12) != key { return .None }
+    let end = data.len() - 8
+    if std.bytes.load_u64_le(data, end) == sum(data[0..end]) { .Some(data[20..end]) } else { .None }
+}
+
+/// One change in the journal: whose it is, the record, and its body, or none if it was removed.
+struct Change { key: bank.Key, id: bank.Id, body: Option<Vec<u8>> }
+const LOG_HEAD: u64 = 12
+
+fn Reader.change(mut r: Reader, d: [u8]) -> Change {
+    let word = r.u64(d)
+    let id = bank.Id { hi: r.u64(d), lo: r.u64(d) }
+    let there = r.u32(d)
+    let body = r.bytes(d)
+    r.ok = r.ok && there < 2 && word >= bank.SECTIONS
+    Change { key: if r.ok { bank.Key.of(word) } else { bank.Key { collection: 0, section: 0 } }, id, body: if there == 1 { .Some(body) } else { .None } }
+}
+fn push_change(mut b: std.bytes.Bytes, key: bank.Key, id: bank.Id, body: Option<Vec<u8>>) {
+    for x in [key.word(), id.hi, id.lo] { b.push_u64_le(x) }
+    b.push_u32_le(if body is .Some(_) { 1 } else { 0 })
+    if body is .Some(x) { push_bytes(mut b, x) } else { push_bytes(mut b, []) }
+}
+/// One entry of the journal, there whole or not at all: "ETRY", its length, its sum, and changes.
+fn push_entry(mut b: std.bytes.Bytes, body: [u8]) {
+    b.push_u32_le(ENTRY)
+    b.push_u32_le(body.len().to_u32())
+    b.push_u64_le(sum(body))
+    b.push_bytes(body)
+}
+/// Reads the entry at `at` into `tail`, and says where it ends, if it is whole.
+fn entry_at(data: [u8], at: u64, mut tail: Vec<Change>) -> Option<u64> {
+    if data.len() < 16 || at > data.len() - 16 || std.bytes.load_u32_le(data, at) != ENTRY { return .None }
+    let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+    if len > data.len() - at - 16 { return .None }
+    let body = data[at + 16..at + 16 + len]
+    if sum(body) != std.bytes.load_u64_le(data, at + 8) { return .None }
+    let r = Reader {}
+    let was = tail.len()
+    while r.ok && r.at < len { tail.push(r.change(body)) }
+    if r.ok { return .Some(at + 16 + len) }
+    tail.truncate(was)
+    .None
+}
+
+/// Reads all entries that are whole, looking for the next after a bad stretch. Says whether there was none.
+fn entries(data: [u8], kind: u64, mut tail: Vec<Change>) -> bool {
+    let whole = data.len() >= LOG_HEAD && std.bytes.load_u64_le(data, 0) == kind
+    let at = if whole { LOG_HEAD } else { 0 }
+    while at < data.len() {
+        if entry_at(data, at, mut tail) is .Some(end) { at = end } else {
+            whole = false
+            at += 1
+        }
+    }
+    whole
+}
+
+// ---------- files ----------
+
+/// Where a section is: 256 folders to a collection, so that none grows long.
+fn place(kind: str, k: bank.Key) -> str { "$kind/${k.collection}/${k.section % 256}/${k.section}" }
+/// The folder a name is in; "" for the root's own.
+fn folder(name: str) -> str {
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != '/' { at -= 1 }
+    if at < 2 { "" } else { "${name[0..at - 1]}" }
+}
+fn read(root: str, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { bank.Refused } {
+    try { .Some(std.sys.Fs.read("$root/$name")?) } catch { e => if e.kind == .NotFound { .None } else { no<Option<Vec<u8>>>("can't read", name, e)? } }
+}
+
+/// Past this the journal is folded when there is time; past `FULL`, as part of saving.
+const BIG: u64 = 65536
+const FULL: u64 = 524288
+
+pub struct State {
+    root: str
+    open: bool = false
+    /// The journal's changes in their order, and the pages that may lack them.
+    tail: Vec<Change> = [], behind: Set<bank.Key> = Set.new<bank.Key>()
+    /// How much of the journal's file is known to be right. `suspect` when that isn't known: it is then written whole, beside the old.
+    size: u64 = 0, suspect: bool = true
+    /// How long the file was when this last read or wrote it; nothing when a write of its own failed half way.
+    known: Option<u64> = .Some(0)
+    /// Folders known to outlast a power cut, names and all.
+    sure: Set<str> = Set.new<str>()
+}
+
+/// Puts a file there whole: at any moment it is the old one or the new. With `lasting`, no power cut undoes it once this returns: a new folder's own name is in the folder above it, so each
+/// of those is flushed too, once a run, up to the one that holds the root.
+fn State.write(mut s: State, name: str, bytes: [u8], lasting: bool) needs { std.sys.Fs } fails { bank.Refused } {
+    // a folder may have been taken from under us: it is made again, once
+    s.try_write(name, bytes, lasting) catch { std.sys.IoError { .. } => {
+        s.sure = Set.new<str>()
+        s.try_write(name, bytes, lasting) catch { e => no<()>("can't write", name, e)? }
+    } }
+}
+fn State.try_write(mut s: State, name: str, bytes: [u8], lasting: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let on = folder(name)
+    let path = "${s.root}/$name"
+    if !lasting {
+        if !std.sys.Fs.exists("${s.root}/$on")? { std.sys.Fs.make_dir_all("${s.root}/$on")? }
+        return std.sys.Fs.write_atomic(path, bytes)?
+    }
+    if !s.sure.contains(on) {
+        std.sys.Fs.make_dir_all("${s.root}/$on")?
+        let up = on.clone()
+        loop {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("${s.root}/$up"))?
+            if up.is_empty() { break }
+            up = folder(up)
+        }
+        // and the two above it: the one that was given, and the one that has its name
+        let over = std.path.parent(s.root) catch { std.NotFound { .. } => "." }
+        for up in [over.clone(), std.path.parent(over) catch { std.NotFound { .. } => "." }] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up))? }
+        let _ = s.sure.insert(move on)
+    }
+    std.sys.Fs.write_durable(path, bytes, .Stable)?
+}
+fn State.remove(s: State, name: str) needs { std.sys.Fs } fails { bank.Refused } { std.sys.Fs.remove_tree("${s.root}/$name") catch { e => no<()>("can't remove", name, e)? } }
+
+// ---------- records ----------
+
+fn State.ready(mut s: State) needs { std.sys.Fs } fails { bank.Refused } {
+    if s.open { return }
+    if read(s.root, "log")? is .Some(data) {
+        let whole = data.len() >= LOG_HEAD && std.bytes.load_u64_le(data, 0) == LOG
+        if whole && std.bytes.load_u32_le(data, 8) > FORMAT { fail bank.Refused { why: "a later version of this app has written here, and its records are left alone" } }
+        whole = entries(data, LOG, mut s.tail)
+        for c in s.tail { let _ = s.behind.insert(c.key) }
+        s.size = data.len()
+        s.known = .Some(data.len())
+        s.suspect = !whole
+        // the end of a save that a crash cut off looks like damage too
+        if !whole {
+            s.write("aside/log", data, true) catch { e => {
+                s.tail.clear()
+                fail e
+            } }
+            // and what was whole takes its place, so that it is found once. If it can't now, the next save does it
+            s.rewrite(std.bytes.Bytes.new()) catch { bank.Refused { .. } => {} }
+        }
+    }
+    s.open = true
+}
+
+/// Refuses if another program has written in the journal since: its changes aren't written over, now or at the next try. A journal that is gone is made again.
+fn State.alone(s: State) needs { std.sys.Fs } fails { bank.Refused } {
+    let .Some(n) = s.known else { return }
+    let there = std.sys.Fs.stat("${s.root}/log") catch { e => if e.kind == .NotFound { return } else { return no<()>("can't look at", "log", e)? } }
+    if there.len != n { fail bank.Refused { why: "another program has written in this folder: only one may use it" } }
+}
+
+/// Writes the journal whole: what the pages may lack, and one more entry.
+fn State.rewrite(mut s: State, more: std.bytes.Bytes) needs { std.sys.Fs } fails { bank.Refused } {
+    s.alone()?
+    s.suspect = true
+    s.known = .None
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(LOG)
+    b.push_u32_le(FORMAT)
+    if s.tail.len() > 0 {
+        let body = std.bytes.Bytes.new()
+        for c in s.tail { push_change(mut body, c.key, c.id, c.body) }
+        push_entry(mut b, body.view_of())
+    }
+    b.push_bytes(more.view_of())
+    s.write("log", b.view_of(), true)?
+    s.size = b.len()
+    s.known = .Some(s.size)
+    s.suspect = false
+}
+fn State.append(mut s: State, more: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open("${s.root}/log", .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, s.size, more)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn State.save(mut s: State, changes: [bank.Write]) needs { std.sys.Fs } fails { bank.Refused } {
+    s.ready()?
+    let body = std.bytes.Bytes.new()
+    for w in changes { push_change(mut body, w.key, w.id, w.body) }
+    let b = std.bytes.Bytes.new()
+    push_entry(mut b, body.view_of())
+    if s.suspect { s.rewrite(b)? } else {
+        // if this fails, what is in the file isn't known
+        s.alone()?
+        s.suspect = true
+        s.known = .None
+        s.append(b.view_of()) catch { e => no<()>("can't write", "log", e)? }
+        s.size += b.len()
+        s.known = .Some(s.size)
+        s.suspect = false
+    }
+    for w in changes {
+        let _ = s.behind.insert(w.key)
+        s.tail.push(Change { key: w.key, id: w.id, body: w.body.clone() })
+    }
+    // too long to leave: each save then folds more pages than it adds, but never many: after a very large one the rest is upkeep's. The save itself is done, whatever comes of this
+    if s.size > FULL { for _ in 0..std.num.min<u64>(changes.len(), 8) + 1 { if !(s.fold() catch { bank.Refused { .. } => false }) { break } } }
+}
+
+fn State.records(mut s: State, key: bank.Key) -> bank.Page needs { std.sys.Fs } fails { bank.Refused } {
+    s.ready()?
+    let page = bank.Page { records: [] }
+    if read(s.root, place("pages", key))? is .Some(data) {
+        let there: Vec<Change> = []
+        let whole = entries(data, PAGE, mut there)
+        // one cut short where an entry ends lacks the empty one that ends a page
+        whole = whole && data.len() >= LOG_HEAD + 16 && std.bytes.load_u64_le(data, data.len() - 16) == ENTRY.to_u64()
+        for c in there { if c.key == key { page.set(c.id, c.body.clone()) } }
+        if !whole {
+            // as it is, it is put aside; then those of its records that are whole take its place, so that it is found once
+            s.write("aside/page-${key.collection}-${key.section}", data, true)?
+            s.write_page(key, page)?
+        }
+    }
+    for c in s.tail { if c.key == key { page.set(c.id, c.body.clone()) } }
+    page
+}
+
+/// Each record is an entry with a sum of its own, so damage to one costs that one.
+fn State.write_page(mut s: State, key: bank.Key, page: bank.Page) needs { std.sys.Fs } fails { bank.Refused } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(PAGE)
+    b.push_u32_le(FORMAT)
+    for r in page.records {
+        let body = std.bytes.Bytes.new()
+        push_change(mut body, key, r.id, .Some(r.body.clone()))
+        push_entry(mut b, body.view_of())
+    }
+    push_entry(mut b, [])
+    s.write(place("pages", key), b.view_of(), true)?
+}
+
+/// One step of folding: a page written, or when all are, a new journal begun. Says whether there is more to do.
+fn State.fold(mut s: State) -> bool needs { std.sys.Fs } fails { bank.Refused } {
+    let keys = s.behind.items_view()
+    if keys.len() == 0 {
+        let tail = std.mem.take<Vec<Change>>(mut s.tail)
+        s.rewrite(std.bytes.Bytes.new()) catch { e => {
+            s.tail = move tail
+            fail e
+        } }
+        return false
+    }
+    let key = keys[keys.len() - 1]
+    let page = s.records(key)?
+    s.write_page(key, page)?
+    let _ = s.behind.remove(key)
+    true
+}
+
+// ---------- the engine ----------
+
+fn State.get(s: State, key: bank.Key) -> Option<bank.Kept> needs { std.sys.Fs } fails { bank.Refused } {
+    let .Some(data) = read(s.root, place("kept", key))? else { return .None }
+    if unseal(data, KEPT, key.word()) is .Some(body) {
+        let r = Reader {}
+        let x = bank.Kept { fresh: r.time(body), until: r.time(body), last: r.time(body), form: r.u32(body), tag: r.bytes(body), bytes: r.bytes(body) }
+        if r.ok { return .Some(x) }
+    }
+    s.remove(place("kept", key))?
+    .None
+}
+fn State.keep(mut s: State, key: bank.Key, x: bank.Kept) needs { std.sys.Fs } fails { bank.Refused } {
+    let b = begin(KEPT, key.word())
+    for t in [x.fresh, x.until, x.last] { b.push_u64_le(t.to_bits()) }
+    b.push_u32_le(x.form)
+    push_bytes(mut b, x.tag)
+    push_bytes(mut b, x.bytes)
+    seal(mut b)
+    s.write(place("kept", key), b.view_of(), false)?
+}
+/// A folder at each step.
+fn State.held(s: State, collection: u32, step: u64) -> Option<Vec<bank.Holding>> needs { std.sys.Fs } fails { bank.Refused } {
+    if step > 255 { return .None }
+    let out: Vec<bank.Holding> = []
+    let names = std.sys.Fs.list("${s.root}/kept/$collection/$step") catch { e => if e.kind == .NotFound { return .Some(out) } else { return no<Option<Vec<bank.Holding>>>("can't list", "kept/$collection/$step", e)? } }
+    for n in names {
+        let section = std.num.parse_u64(n.name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        let key = bank.Key { collection, section }
+        if section < bank.SECTIONS { if s.get(key)? is .Some(x) { out.push(bank.Holding { key, bytes: x.bytes.len(), until: x.until, last: x.last }) } }
+    }
+    .Some(out)
+}
+
+/// What an engine of files in the folder `root` begins with. All of it is in a folder of its own there, `bank.files`: nothing beside that is ever read, written or removed, whatever the folder holds.
+pub fn at(root: str) -> Shared<Mutex<State>> { Shared.new_mutex<State>(State { root: "$root/bank.files" }) }
+
+pub layer Files(root: str): bank.Engine needs { std.sys.Fs } {
+    let s: Shared<Mutex<State>> = at(root)
+    fn get(key: bank.Key) -> Option<bank.Kept> fails { bank.Refused } { Shared.with_mutex(s) { mut x => x.get(key)? } }
+    fn keep(key: bank.Key, k: bank.Kept) fails { bank.Refused } { Shared.with_mutex(s) { mut x => x.keep(key, k)? } }
+    fn records(key: bank.Key) -> bank.Page fails { bank.Refused } { Shared.with_mutex(s) { mut x => x.records(key)? } }
+    fn save(changes: [bank.Write]) fails { bank.Refused } { Shared.with_mutex(s) { mut x => x.save(changes)? } }
+    fn held(collection: u32, step: u64) -> Option<Vec<bank.Holding>> fails { bank.Refused } { Shared.with_mutex(s) { mut x => x.held(collection, step)? } }
+    fn let_go(collection: u32, section: Option<u64>) fails { bank.Refused } {
+        Shared.with_mutex(s) { mut x => x.remove(if section is .Some(n) { place("kept", bank.Key { collection, section: n }) } else { "kept/$collection" })? }
+    }
+    fn upkeep() -> bool fails { bank.Refused } { Shared.with_mutex(s) { mut x => if x.size > BIG { x.fold()? } else { false } } }
+}

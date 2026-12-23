@@ -1,0 +1,69 @@
+/// The smallest engine: memory. It refuses when it is told to, and as a real one may, sometimes after it has done what it was asked.
+namespace bank.proof
+
+pub struct Memory {
+    kept: Map<bank.Key, bank.Kept> = Map.new<bank.Key, bank.Kept>(), pages: Map<bank.Key, bank.Page> = Map.new<bank.Key, bank.Page>()
+    /// One call in so many is refused; none when 0. `chance` is what is drawn from.
+    odds: u64 = 0, chance: u64 = 1
+}
+/// Whether to refuse now: 0 no, 1 before doing it, 2 after.
+@overflow(wrap)
+fn Memory.roll(mut m: Memory) -> u64 {
+    if m.odds == 0 { return 0 }
+    m.chance = m.chance * 6364136223846793005 + 1442695040888963407
+    if (m.chance >> 33) % m.odds > 0 { 0 } else { 1 + (m.chance >> 40) % 2 }
+}
+pub fn memory() -> Shared<Mutex<Memory>> { Shared.new_mutex<Memory>(Memory {}) }
+
+fn done(roll: u64) fails { bank.Refused } { if roll > 0 { fail bank.Refused { why: "told to" } } }
+
+fn also(m: Shared<Mutex<Memory>>) -> Shared<Mutex<Memory>> { m.share() }
+
+pub layer InMemory(handle: Shared<Mutex<Memory>>): bank.Engine {
+    let m: Shared<Mutex<Memory>> = also(handle)
+    fn get(key: bank.Key) -> Option<bank.Kept> fails { bank.Refused } {
+        done(Shared.with_mutex(m) { mut x => x.roll() })?
+        Shared.with_mutex(m) { mut x => x.kept.lookup(key) }
+    }
+    fn keep(key: bank.Key, k: bank.Kept) fails { bank.Refused } {
+        let roll = Shared.with_mutex(m) { mut x => x.roll() }
+        if roll != 1 { Shared.with_mutex(m) { mut x => x.kept.insert(key, k.clone()) } }
+        done(roll)?
+    }
+    fn records(key: bank.Key) -> bank.Page fails { bank.Refused } {
+        done(Shared.with_mutex(m) { mut x => x.roll() })?
+        let page = Shared.with_mutex(m) { mut x => x.pages.lookup(key) }
+        page ?? bank.Page { records: [] }
+    }
+    fn save(changes: [bank.Write]) fails { bank.Refused } {
+        let roll = Shared.with_mutex(m) { mut x => x.roll() }
+        if roll != 1 {
+            Shared.with_mutex(m) { mut x =>
+                for w in changes {
+                    let page = x.pages.remove(w.key) ?? bank.Page { records: [] }
+                    page.set(w.id, w.body.clone())
+                    x.pages.insert(w.key, move page)
+                }
+            }
+        }
+        done(roll)?
+    }
+    fn held(collection: u32, step: u64) -> Option<Vec<bank.Holding>> fails { bank.Refused } {
+        if step > 0 { return .None }
+        .Some(Shared.with_mutex(m) { mut x =>
+            let out: Vec<bank.Holding> = []
+            for key in x.kept.keys_view() { if key.collection == collection { if x.kept.get_view(key) is .Some(k) { out.push(bank.Holding { key, bytes: k.bytes.len(), until: k.until, last: k.last }) } } }
+            out
+        })
+    }
+    fn let_go(collection: u32, section: Option<u64>) fails { bank.Refused } {
+        let roll = Shared.with_mutex(m) { mut x => x.roll() }
+        if roll != 1 {
+            Shared.with_mutex(m) { mut x =>
+                let keys: Vec<bank.Key> = [k for k in x.kept.keys_view() if k.collection == collection && (section is .None || section == .Some(k.section))]
+                for k in keys { let _ = x.kept.remove(k) }
+            }
+        }
+        done(roll)?
+    }
+}

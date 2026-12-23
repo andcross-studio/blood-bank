@@ -1,0 +1,389 @@
+/// Files put through the promises on a disk that is hurt, and what is particular to them: the power cut at every step, damage, and a later version's files.
+namespace bank.files
+
+test "files keep the promises on a disk that fills, fails and tears, and through power cuts" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = bank.proof.Book {}
+        for _ in 0..5u64 {
+            provide { Files("/bank") } {
+                for _ in 0..5u64 {
+                    std.sim.Disk.faults(if t.bool() { std.sim.SimFsFaults { eio_at: t.pick(400), space: if t.bool() { 0 } else { 500 + t.pick(6000) }, short_write_at: t.pick(90), drop_dirty_on_sync_eio: t.bool() } } else { std.sim.SimFsFaults { eio_at: 0, space: 0 } })
+                    assert b.live(mut t, 12)
+                }
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+            std.sim.Disk.crash(t.pick(1000000))
+            provide { Files("/bank") } { assert b.after()? }
+        }
+    }
+}
+
+fn one(s: u64, id: u64, v: u8) -> bank.Write { bank.Write { number: 0, key: bank.proof.records_at(s), id: bank.Id { hi: 1, lo: id }, body: if v == 0 { .None } else { .Some(bank.proof.body(v)) } } }
+
+/// Two saves folded away; then one of three changes, a removal, a fold, and one more: the power goes at every single step of it.
+layer Folding: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let s = State { root: "/bank/bank.files" }
+        try {
+            for i in 0..bank.proof.SECTIONS { s.save([one(i, 0, 1), one(i, 1, 1)])? }
+            while s.fold()? {}
+            s.save([one(0, 2, 1)])?
+        } catch { e => fail std.sys.io(.Invalid, e.why) }
+    }
+    fn run() fails { std.sys.IoError } {
+        let s = State { root: "/bank/bank.files" }
+        try {
+            s.save([one(0, 0, 2), one(1, 0, 2), one(5, 2, 2)])?
+            s.save([one(2, 1, 0)])?
+            while s.fold()? {}
+            s.save([one(3, 1, 3)])?
+        } catch { e => fail std.sys.io(.Invalid, e.why) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let b = bank.proof.Book {}
+        for i in 0..bank.proof.SECTIONS {
+            b.said.push((i, 0, 1))
+            b.said.push((i, 1, 1))
+        }
+        b.said.push((0, 2, 1))
+        b.safe = b.said.len()
+        for x in [(0u64, 0u64, 2u8), (1, 0, 2), (5, 2, 2), (2, 1, 0), (3, 1, 3)] { b.said.push(x) }
+        b.maybe = [b.safe + 3, b.safe + 4, b.safe + 5]
+        provide { Files("/bank") } { b.after() catch { bank.Refused { why } => fail std.sys.io(.Invalid, why) } }
+    }
+}
+test "files: the power may go at any step of saving and folding" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Folding } {
+        let swept = std.sim.sim_fs_cut_sweep()?
+        assert swept.baseline()
+        assert swept.edges() > 20
+        assert swept.first_bad().0 == 0
+        assert swept.passed()
+    }
+}
+
+test "files: a damaged one costs what was on the damaged part, never a trap and never the rest" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        let s = State { root: "/bank" }
+        for i in 0..4u64 { s.save([one(i, 0, 1)])? }
+        while s.fold()? {}
+        for i in 0..4u64 { s.save([one(i, 1, 2)])? }
+        let which = t.pick(5)
+        let path = if which == 4 { "/bank/log" } else { "/bank/${place("pages", bank.proof.records_at(which))}" }
+        let data = std.sys.Fs.read(path)?
+        let cut = t.pick(3) == 0
+        let at = t.pick(data.len())
+        if cut { data.truncate(at) } else { data[at] = data[at] ^ (1 + t.pick(255)).to_u8() }
+        std.sys.Fs.write(path, data)?
+        let again = State { root: "/bank" }
+        let lost: u64 = 0
+        let newer = false
+        for i in 0..4u64 {
+            let p = again.records(bank.proof.records_at(i)) catch { bank.Refused { why } => {
+                newer = true
+                assert why.contains("later version")
+                bank.Page { records: [] }
+            } }
+            for id in 0..2u64 { if p.find(bank.Id { hi: 1, lo: id }) is .Some(r) { assert r.body == bank.proof.body(id.to_u8() + 1) } else { lost += 1 } }
+        }
+        if newer {
+            // the bytes that say the version now say a later one: nothing is touched
+            assert which == 4 && at >= 8 && at < 12 && std.sys.Fs.read(path)? == data
+        } else {
+            assert lost <= (if which == 4 && cut { 4u64 } else { 1u64 })
+            if lost > 0 { assert std.sys.Fs.list("/bank/aside")?.len() == 1 }
+            again.save([one(0, 0, 5)])?
+            let third = State { root: "/bank" }
+            assert third.records(bank.proof.records_at(0))?.records[0].body == bank.proof.body(5)
+        }
+    }
+}
+
+test "files: folding keeps the journal short however long it runs, and one removed underneath is made again" {
+    provide { std.sys.MemFs } {
+        let s = State { root: "/bank" }
+        let longest: u64 = 0
+        for i in 0..2000u64 {
+            s.save([one(i % 5, i % 3, (i % 200).to_u8() + 1)])?
+            if s.size > 4000 { while s.fold()? {} }
+            longest = std.num.max<u64>(longest, s.size)
+        }
+        assert longest < 4200
+        std.sys.Fs.remove_tree("/bank/pages")?
+        s.save([one(9 % 5, 0, 7)])?
+        while s.fold()? {}
+        let again = State { root: "/bank" }
+        assert again.records(bank.proof.records_at(4))?.records[0].body == bank.proof.body(7)
+    }
+}
+
+test "files: twenty thousand changes are one save, safe before they are folded, and upkeep folds them" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let changes: Vec<bank.Write> = []
+        for i in 0..20000u64 { changes.push(bank.Write { number: i, key: bank.Key { collection: 3, section: i % 1200 }, id: bank.Id { hi: 0, lo: i }, body: .Some(bank.proof.body((i % 250).to_u8())) }) }
+        let s = State { root: "/bank" }
+        s.save(changes)?
+        // it came back without folding them all
+        assert s.behind.len() > 1100
+        std.sim.Disk.crash(7)
+        let again = State { root: "/bank" }
+        assert again.records(bank.Key { collection: 3, section: 77 })?.records.len() == 17
+        let steps: u64 = 0
+        while again.fold()? { steps += 1 }
+        assert steps >= 1200 && again.size < 100
+        std.sim.Disk.crash(8)
+        let third = State { root: "/bank" }
+        let n: u64 = 0
+        for k in 0..1200u64 { n += third.records(bank.Key { collection: 3, section: k })?.records.len() }
+        assert n == 20000
+    }
+}
+
+test "a device that is full is told apart from one that fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        provide { Files("/bank") } {
+            bank.Engine.save([one(0, 0, 1)])?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try { bank.Engine.save([one(0, 1, 1)])?; "saved" } catch { bank.Refused { full, .. } => if full { "full" } else { "failed" } }) == "full"
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1, space: 0 })
+            assert (try { bank.Engine.save([one(0, 1, 1)])?; "saved" } catch { bank.Refused { full, .. } => if full { "full" } else { "failed" } }) != "full"
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            bank.Engine.save([one(0, 1, 1)])?
+            assert bank.Engine.records(bank.proof.records_at(0))?.records.len() == 2
+        }
+    }
+}
+
+struct Nothing { n: u64 }
+layer Nobody: bank.Wire {
+    fn ask(_ticket: u32, _key: bank.Key, _tag: [u8]) {}
+    fn cancel(_ticket: u32) {}
+}
+fn two(a: u64, b: u64) -> Vec<u8> {
+    let x = std.bytes.Bytes.new()
+    x.push_u64_le(a)
+    x.push_u64_le(b)
+    std.bytes.Bytes.into_vec(move x)
+}
+/// What a record in section `s` says: which deed it is from, and which change since. Zeros when it isn't there.
+fn said(s: u64) -> (u64, u64) needs { bank.Engine } fails { bank.Refused } {
+    let page = bank.Engine.records(bank.proof.records_at(s))?
+    if page.find(bank.Id { hi: 1, lo: 0 }) is .Some(r) { (std.bytes.load_u64_le(r.body, 0), std.bytes.load_u64_le(r.body, 8)) } else { (0, 0) }
+}
+/// Deeds of two records in one frame, and the first of the two changed alone while they wait, by a draw: the power goes at every step.
+layer Deeds(seed: u64): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {}
+    fn run() fails { std.sys.IoError } {
+        let t = std.tape.fresh(seed)
+        let (d, till) = bank.open<Nothing>()
+        let rules: Vec<bank.Rules> = [bank.Rules { records: true } for _ in 0..bank.proof.records_at(0).collection + 1]
+        let c = bank.Clerk.new<Nothing>(move till, move rules)
+        let id = bank.Id { hi: 1, lo: 0 }
+        let deed: u64 = 0
+        provide { Files("/bank"), Nobody } {
+            for i in 0..40u64 {
+                let now = i.to_f64() * 0.1
+                let _ = d.turn(now, 4)
+                let what = t.pick(4)
+                if what == 0 || deed == 0 {
+                    deed += 1
+                    let _ = d.write(bank.proof.records_at(0), id, .Some(two(deed, 0)))
+                    let _ = d.write(bank.proof.records_at(1), id, .Some(two(deed, 0)))
+                } else if what < 3 { let _ = d.write(bank.proof.records_at(0), id, .Some(two(deed, i))) }
+                let _ = d.turn(now, 4)
+                for _ in 0..t.pick(4) { if c.turn(now, now, { _k, _b => .None }).due > now { break } }
+            }
+        }
+        let trouble = c.refused.clone()
+        d.close()
+        c.close()
+        if !trouble.is_empty() { fail std.sys.io(.Invalid, trouble) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        provide { Files("/bank") } { try { said(0)?.0 == said(1)?.0 } catch { bank.Refused { why, .. } => fail std.sys.io(.Invalid, why) } }
+    }
+}
+test "files: two records written in one frame are both there or neither, though one is written again while they wait" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, Deeds(seed) } {
+        let swept = std.sim.sim_fs_cut_sweep()?
+        assert swept.baseline()
+        assert swept.edges() > 20
+        assert swept.first_bad().0 == 0
+        assert swept.passed()
+    }
+}
+
+test "files: one damaged record among good ones: the others show, now and after, and the damaged file is kept" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        let s = State { root: "/bank" }
+        for i in 0..20u64 { s.save([one(0, i, 1)])? }
+        while s.fold()? {}
+        let path = "/bank/${place("pages", bank.proof.records_at(0))}"
+        let data = std.sys.Fs.read(path)?
+        let at = LOG_HEAD + t.pick(data.len() - LOG_HEAD - 16)
+        data[at] = data[at] ^ (1 + t.pick(255)).to_u8()
+        std.sys.Fs.write(path, data)?
+        for _ in 0..2u64 {
+            let again = State { root: "/bank" }
+            let page = again.records(bank.proof.records_at(0))?
+            assert page.records.len() == 19
+            for r in page.records { assert r.body == bank.proof.body(1) }
+        }
+        assert std.sys.Fs.read("/bank/aside/page-${bank.proof.records_at(0).collection}-${bank.proof.records_at(0).section}")? == data
+    }
+}
+test "files: a file that may not be read is refused, not taken for one that isn't there" {
+    provide { std.sys.Fs.Empty } { assert (read("/bank", "log") catch { bank.Refused { .. } => .Some([]) }) is .None }
+    assert (try { no<bool>("can't read", "log", std.sys.io_of(std.os.EPERM, "log"))? } catch { bank.Refused { full, .. } => !full })
+    assert std.sys.io_of(std.os.EPERM, "log").kind == .Denied
+}
+
+test "files: nothing that was in the folder it is given is touched, whatever its name" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        let theirs = ["/home/log", "/home/pages/0/5/5", "/home/kept/0/0/0", "/home/kept/2/1/1", "/home/aside/log", "/home/letters.txt"]
+        for p in theirs {
+            std.sys.Fs.make_dir_all(std.path.parent(p) catch { std.NotFound { .. } => "/" })?
+            std.sys.Fs.write(p, std.bytes.of_str("mine: $p"))?
+        }
+        provide { Files("/home") } {
+            let b = bank.proof.Book {}
+            assert b.live(mut t, 60)
+            for c in 0..4u32 { bank.Engine.let_go(c, .None)? }
+            while bank.Engine.upkeep()? {}
+        }
+        for p in theirs { assert std.sys.Fs.read(p)? == std.bytes.of_str("mine: $p") }
+        assert std.sys.Fs.list("/home")?.len() == 6
+    }
+}
+test "files: a second program on the same folder is refused, and what the first saved stays" {
+    provide { std.sys.MemFs } {
+        let (a, b) = (State { root: "/bank" }, State { root: "/bank" })
+        a.save([one(0, 0, 1)])?
+        assert b.records(bank.proof.records_at(0))?.records.len() == 1
+        a.save([one(0, 1, 1)])?
+        // at every try, and told apart from a disk that is full or fails
+        for _ in 0..3u64 { assert (try { b.save([one(0, 2, 1)])?; false } catch { bank.Refused { why, full } => !full && why.starts_with("another program") }) }
+        // folding would write the journal again too
+        while b.fold() catch { bank.Refused { .. } => false } {}
+        // and the first goes on
+        a.save([one(0, 3, 1)])?
+        let c = State { root: "/bank" }
+        assert c.records(bank.proof.records_at(0))?.records.len() == 3
+        // both begin with nothing there
+        let (d, e) = (State { root: "/new" }, State { root: "/new" })
+        assert d.records(bank.proof.records_at(0))?.records.len() + e.records(bank.proof.records_at(0))?.records.len() == 0
+        d.save([one(0, 0, 1)])?
+        for _ in 0..2u64 { assert (try { e.save([one(0, 1, 1)])?; false } catch { bank.Refused { .. } => true }) }
+        let f = State { root: "/new" }
+        assert f.records(bank.proof.records_at(0))?.records.len() == 1
+    }
+}
+
+/// Twenty records in a page and three in the journal, one of each damaged; then the first look at them, with the power cut at every step of it.
+layer Finding: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let s = State { root: "/bank" }
+        try {
+            for i in 0..20u64 { s.save([one(0, i, 1)])? }
+            while s.fold()? {}
+            for i in 20..23u64 { s.save([one(0, i, 1)])? }
+        } catch { e => fail std.sys.io(.Invalid, e.why) }
+        for name in [place("pages", bank.proof.records_at(0)), "log"] {
+            let data = std.sys.Fs.read("/bank/$name")?
+            data[LOG_HEAD + 30] = data[LOG_HEAD + 30] ^ 1
+            std.sys.Fs.write_durable("/bank/$name", data, .Stable)?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        let s = State { root: "/bank" }
+        let _ = s.records(bank.proof.records_at(0)) catch { e => fail std.sys.io(.Invalid, e.why) }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let s = State { root: "/bank" }
+        let page = s.records(bank.proof.records_at(0)) catch { e => fail std.sys.io(.Invalid, e.why) }
+        // each damaged file is there whole, under its name; a cut may leave an unfinished one beside them
+        let k = bank.proof.records_at(0)
+        let ok = page.records.len() == 21
+        for name in ["log", "page-${k.collection}-${k.section}"] {
+            let data = std.sys.Fs.read("/bank/aside/$name")?
+            let there: Vec<Change> = []
+            ok = ok && !entries(data, if name == "log" { LOG } else { PAGE }, mut there) && there.len() == (if name == "log" { 2 } else { 19 })
+        }
+        ok
+    }
+}
+test "files: damage is found once, and killed at any step of finding it, the good records are there at the next opening" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Finding } {
+        let swept = std.sim.sim_fs_cut_sweep()?
+        assert swept.baseline()
+        assert swept.first_bad().0 == 0
+        assert swept.passed()
+    }
+    provide { std.sys.MemFs } {
+        provide { Finding } { std.sim.CutSweepTarget.setup()? }
+        for life in 0..3u64 {
+            let s = State { root: "/bank" }
+            assert s.records(bank.proof.records_at(0))?.records.len() == 21
+            assert std.sys.Fs.exists("/bank/aside")? == (life == 0)
+            // taken away: only damage found again would bring it back
+            if life == 0 { std.sys.Fs.remove_tree("/bank/aside")? }
+        }
+    }
+}
+
+/// The disk below, on which nothing can be read while it is locked. A file that is asked for is there, and refused.
+shareable service Lock {
+    fn lock(on: bool);
+    fn locked() -> bool;
+}
+layer Switch(): Lock {
+    let shut: Shared<Mutex<bool>> = Shared.new_mutex<bool>(false)
+    fn lock(on: bool) { Shared.with_mutex(shut) { mut x => x = on } }
+    fn locked() -> bool { Shared.with_mutex(shut) { mut x => x } }
+}
+layer Locked: std.sys.Fs needs { std.sys.Fs, Lock } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if Lock.locked() { fail std.sys.io_of(std.os.EPERM, path) }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+test "files: a journal that is locked is left as it is, and what was written meanwhile joins it once it can be read" {
+    provide { std.sys.MemFs } {
+        let s = State { root: "/bank/bank.files" }
+        s.save([one(0, 0, 1)])?
+        let was = std.sys.Fs.read("/bank/bank.files/log")?
+        provide { Switch, Locked, Nobody } {
+            Lock.lock(true)
+            provide { Files("/bank") } {
+                let key = bank.proof.records_at(0)
+                let (d, till) = bank.open<Nothing>()
+                let c = bank.Clerk.new<Nothing>(move till, [bank.Rules { records: true } for _ in 0..key.collection + 1])
+                let ok = true
+                for i in 0..200u64 {
+                    let now = i.to_f64() * 0.1
+                    if i == 150 {
+                        Lock.lock(false)
+                        ok = ok && (std.sys.Fs.read("/bank/bank.files/log") catch { std.sys.IoError { .. } => [] }) == was
+                        c.unlocked()
+                    }
+                    let _ = d.turn(now, 4)
+                    d.watch(key)
+                    if i == 20 { let _ = d.write(key, bank.Id { hi: 1, lo: 1 }, .Some(bank.proof.body(2))) }
+                    for _ in 0..4u64 { if c.turn(now, now, { _k, _b => .None }).due > now { break } }
+                    if i < 150 { ok = ok && d.records(key) is .Not(_) }
+                }
+                ok = ok && d.saved() == 1 && (if d.records(key) is .Here(p) { p.records.len() == 2 } else { false })
+                d.close()
+                c.close()
+                assert ok
+            }
+        }
+        let again = State { root: "/bank/bank.files" }
+        assert again.records(bank.proof.records_at(0))?.records.len() == 2
+    }
+}

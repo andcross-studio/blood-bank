@@ -1,0 +1,30 @@
+/// Where things are kept: this is how a store is connected to the bank. What an engine does inside is its own; these are its promises, and `bank.proof` tests them.
+namespace bank
+
+/// It couldn't, and why, in plain words; and whether that is because the device is full. What was being kept may or may not be.
+pub struct Refused { pub why: str, pub full: bool = false }
+
+/// An answer from the network, as it is kept. The wall-clock seconds from which it is old, until which it may be used, and at which it was last needed; what its source calls this
+/// version of it; which of the app's versions its bytes are in; and they.
+pub struct Kept { pub fresh: f64, pub until: f64, pub last: f64, pub tag: Vec<u8>, pub form: u32, pub bytes: Vec<u8> }
+
+/// Something held, and how big it is.
+@derive(Copy)
+pub struct Holding { pub key: Key, pub bytes: u64, pub until: f64, pub last: f64 }
+
+pub service Engine {
+    /// What was last kept under a key, whole; or nothing. Anything it can't read whole is nothing.
+    fn get(key: Key) -> Option<Kept> fails { Refused };
+    /// Keeps an answer in place of the one before. It may be lost, but is never half there.
+    fn keep(key: Key, x: Kept) fails { Refused };
+    /// A section's records, with every change saved so far.
+    fn records(key: Key) -> Page fails { Refused };
+    /// Saves changes, in their order, all or none. **Once this returns, no kill and no power cut undoes them.** If it fails, all or none may be there, and they may be given again.
+    fn save(changes: [Write]) fails { Refused };
+    /// What is held of a collection's answers, some at each `step` from 0; nothing when that was all.
+    fn held(collection: u32, step: u64) -> Option<Vec<Holding>> fails { Refused };
+    /// Lets one answer go, or all of a collection's. Never records.
+    fn let_go(collection: u32, section: Option<u64>) fails { Refused };
+    /// One short step of whatever upkeep it needs, when there is time. True if there is more.
+    fn upkeep() -> bool fails { Refused } { false }
+}

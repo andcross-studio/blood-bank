@@ -1,0 +1,137 @@
+/// The fetcher: the only place that asks the network. Pure: each turn it is told the time and what is wanted that isn't here, the most wanted first, and answers with
+/// what to ask for and what to call off.
+///
+/// One thing is one request, however many want it. What nobody wants any more is called off. A touch is asked for at once; anything else must have been wanted for `DWELL`,
+/// so that a list flung past asks for nothing. When a collection has all its requests out, a guess gives way to what isn't one. What fails is left alone for 1, 2, 4 … 60
+/// seconds, or as long as its source says.
+namespace bank.fetcher
+
+pub const DWELL: f64 = 0.1
+/// A request unanswered this long has failed.
+pub const PATIENCE: f64 = 20.0
+
+@derive(Copy, Eq)
+pub enum Why { Touched, Watched, Guessed }
+/// Something that isn't here, and since when it has been wanted.
+@derive(Copy)
+pub struct Want { pub word: u64, pub why: Why, pub since: f64 }
+
+@derive(Copy)
+struct Job { word: u64, ticket: u32, since: f64 }
+@derive(Copy)
+struct Woe { word: u64, trouble: bank.Trouble, tries: u32, again: f64 }
+
+@derive(Copy, Eq)
+pub enum Act { Ask { word: u64, ticket: u32 }, Cancel { ticket: u32 } }
+
+pub struct Fetcher { jobs: Vec<Job> = [], woes: Vec<Woe> = [], ticket: u32 = 0 }
+
+fn Fetcher.job(f: Fetcher, word: u64) -> Option<u64> { f.jobs.find_index { j => j.word == word } }
+fn Fetcher.woe(f: Fetcher, word: u64) -> Option<u64> { f.woes.find_index { w => w.word == word } }
+fn find(wants: [Want], word: u64) -> Option<Want> {
+    for w in wants { if w.word == word { return .Some(w) } }
+    .None
+}
+fn Fetcher.off(mut f: Fetcher, i: u64) {
+    f.jobs[i] = f.jobs[f.jobs.len() - 1]
+    f.jobs.truncate(f.jobs.len() - 1)
+}
+
+/// What to do now, into `acts`; and when there will be more to do though nothing happens.
+pub fn Fetcher.step(mut f: Fetcher, wants: [Want], rules: [bank.Rules], now: f64, mut acts: Vec<Act>) -> f64 {
+    let i: u64 = 0
+    while i < f.jobs.len() {
+        let j = f.jobs[i]
+        let late = now - j.since > PATIENCE
+        if !late && find(wants, j.word) is .Some(_) {
+            i += 1
+            continue
+        }
+        f.off(i)
+        acts.push(.Cancel { ticket: j.ticket })
+        if late { f.fret(j.word, .Failed, 0.0, now) }
+    }
+    // what isn't found is asked for again when it is wanted anew; other failures are forgotten once their pause is over
+    f.woes.retain { w => (if find(wants, w.word) is .Some(_) { true } else { w.trouble != .Gone && now < w.again }) }
+    let due = bank.NEVER
+    for w in wants {
+        if f.job(w.word) is .Some(_) { continue }
+        let at = if w.why == .Touched { w.since } else { w.since + DWELL }
+        if f.woe(w.word) is .Some(o) { at = std.f64.max(at, f.woes[o].again) }
+        if at > now {
+            due = std.f64.min(due, at)
+            continue
+        }
+        let c = bank.Key.of(w.word).collection
+        let out: u64 = 0
+        let guess: Option<u64> = .None
+        for n in 0..f.jobs.len() {
+            if bank.Key.of(f.jobs[n].word).collection != c { continue }
+            out += 1
+            if find(wants, f.jobs[n].word) is .Some(o) { if o.why == .Guessed { guess = .Some(n) } }
+        }
+        if out >= rules[c.to_u64()].flight {
+            // it gives way, or this waits for an answer
+            let .Some(n) = guess else { continue }
+            if w.why == .Guessed { continue }
+            acts.push(.Cancel { ticket: f.jobs[n].ticket })
+            f.off(n)
+        }
+        f.ticket = f.ticket % 0xFFFFFFFu32 + 1
+        f.jobs.push(Job { word: w.word, ticket: f.ticket, since: now })
+        acts.push(.Ask { word: w.word, ticket: f.ticket })
+    }
+    for j in f.jobs { due = std.f64.min(due, j.since + PATIENCE + 0.001) }
+    due
+}
+
+/// A request has been answered: whose it was, unless nobody waits for it any more. A second answer to one is nobody's.
+pub fn Fetcher.answered(mut f: Fetcher, ticket: u32) -> Option<u64> {
+    for i in 0..f.jobs.len() {
+        if f.jobs[i].ticket == ticket {
+            let word = f.jobs[i].word
+            f.off(i)
+            return .Some(word)
+        }
+    }
+    .None
+}
+
+/// Something couldn't be had. `wait` is how long its source asks to be left alone, or 0.
+pub fn Fetcher.fret(mut f: Fetcher, word: u64, trouble: bank.Trouble, wait: f64, now: f64) {
+    let tries: u32 = 1
+    if f.woe(word) is .Some(i) {
+        tries = std.num.min<u32>(f.woes[i].tries, 100) + 1
+        let _ = f.woes.swap_remove(i) catch { std.NotFound { .. } => return }
+    }
+    // what failed together doesn't come back together
+    let pause = std.f64.min(60.0, (1u32 << (std.num.min<u32>(tries, 7) - 1)).to_f64()) * (1.0 + (word % 7).to_f64() * 0.04)
+    // a thing not found may be there later: 30 s, then 1, 2, 4 … 60 minutes
+    let long = std.f64.min(3600.0, 30.0 * (1u32 << (std.num.min<u32>(tries, 8) - 1)).to_f64())
+    f.woes.push(Woe { word, trouble, tries, again: now + std.f64.max(wait, match trouble { .Offline => 30.0, .Gone => long, _ => pause }) })
+}
+/// It has come, and is good.
+pub fn Fetcher.good(mut f: Fetcher, word: u64) { f.woes.retain { w => w.word != word } }
+/// The network is back: what failed is asked for at once, though not what wasn't found.
+pub fn Fetcher.online(mut f: Fetcher) { f.woes.retain { w => w.trouble == .Gone } }
+
+/// What to tell the UI: nothing until a thing has failed twice, unless there is no hope of its coming soon.
+pub fn Fetcher.trouble(f: Fetcher, word: u64) -> Option<bank.Trouble> {
+    if f.woe(word) is .Some(i) { if f.woes[i].tries > 1 || f.woes[i].trouble != .Failed { return .Some(f.woes[i].trouble) } }
+    .None
+}
+
+/// In plain words, what is being done about something that isn't here.
+pub fn Fetcher.explain(f: Fetcher, word: u64, now: f64) -> str {
+    if f.job(word) is .Some(i) { return "asked for ${tenths(now - f.jobs[i].since)} s ago" }
+    if f.woe(word) is .Some(i) {
+        let w = f.woes[i]
+        let why = match w.trouble { .Failed => "it failed", .Offline => "there is no network", .Gone => "its source has none", .Unreadable => "it came and couldn't be read", .Disk => "the engine refused" }
+        return "$why, ${w.tries} times running; to be asked again in ${tenths(w.again - now)} s"
+    }
+    "not asked for yet"
+}
+pub fn tenths(s: f64) -> str {
+    let n = (std.f64.max(s, 0.0) * 10.0).to_u64()
+    "${n / 10}.${n % 10}"
+}

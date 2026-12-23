@@ -1,0 +1,2 @@
+/// `bank.rig`: a bank with threads and plain HTTP to this machine, in one call. For trying things and for tests: it has no TLS. An app brings its own.
+Package { name: "bank.rig", src: ".", caps: [.Net, .Clock, .Scheduler], deps: [Dep { name: "bank" }] }

@@ -1,0 +1,124 @@
+/// The promises of `bank.Engine`, as tests any engine can be put through. An engine's own tests call `live` for a while, kill it in whatever way it can be killed, open it again,
+/// and call `after`; and do so many times over, with it full, failing or damaged as that engine can be.
+namespace bank.proof
+
+/// What an engine has been asked to save, in order, and what it has said.
+pub struct Book {
+    /// (section, id, value): 0 is a removal.
+    said: Vec<(u64, u64, u8)> = []
+    /// How many of them were called safe, and after which others it was asked and failed: it may have them all the same.
+    pub safe: u64 = 0, maybe: Vec<u64> = []
+    pub refused: u64 = 0
+    kept: Map<u64, u64> = Map.new<u64, u64>()
+    turn: u64 = 0
+}
+const SECTIONS: u64 = 6
+const IDS: u64 = 3
+fn records_at(s: u64) -> bank.Key { bank.Key { collection: 1, section: s * 257 } }
+fn answer_at(s: u64) -> bank.Key { bank.Key { collection: 0, section: s * 131 } }
+fn body(v: u8) -> Vec<u8> { [v; 40].to_vec() }
+
+/// Every record's value after the first `n` things said.
+fn Book.state(b: Book, n: u64) -> [u8; 18] {
+    let out: [u8; 18] = [0; 18]
+    for i in 0..n { out[b.said[i].0 * IDS + b.said[i].1] = b.said[i].2 }
+    out
+}
+fn found() -> [u8; 18] needs { bank.Engine } fails { bank.Refused } {
+    let out: [u8; 18] = [0; 18]
+    for s in 0..SECTIONS {
+        let p = bank.Engine.records(records_at(s))?
+        let n: u64 = 0
+        for id in 0..IDS {
+            if p.find(bank.Id { hi: 1, lo: id }) is .Some(r) {
+                n += 1
+                // 255 is never written: it stands for a record that isn't one of ours
+                out[s * IDS + id] = if r.body == body(if r.body.len() > 0 { r.body[0] } else { 255 }) { r.body[0] } else { 255 }
+            }
+        }
+        if p.records.len() != n { out[s * IDS] = 255 }
+    }
+    out
+}
+
+/// Uses an engine for `steps`: saves, reads, keeps and lets go, whether or not it refuses. What it says must agree with what it was asked.
+pub fn Book.live(mut b: Book, mut t: std.Tape, steps: u64) -> bool needs { bank.Engine } {
+    for _ in 0..steps {
+        b.turn += 1
+        match t.pick(6) {
+            0 | 1 | 2 => {
+                for _ in 0..1 + t.pick(3) { b.said.push((t.pick(SECTIONS), t.pick(IDS), if t.pick(4) == 0 { 0 } else { 1 + (b.turn % 250).to_u8() })) }
+                // what isn't safe yet is given again with the next, as the bank does
+                let wait: Vec<bank.Write> = [bank.Write { number: 0, key: records_at(x.0), id: bank.Id { hi: 1, lo: x.1 }, body: if x.2 == 0 { .None } else { .Some(body(x.2)) } } for x in b.said.view_of()[b.safe..b.said.len()]]
+                bank.Engine.save(wait) catch { bank.Refused { .. } => {
+                    b.refused += 1
+                    b.maybe.push(b.said.len())
+                    continue
+                } }
+                b.safe = b.said.len()
+                b.maybe.clear()
+                // and it reads back
+                let now = found() catch { bank.Refused { .. } => continue }
+                if now != b.state(b.safe) { return false }
+            }
+            3 => {
+                let s = t.pick(9)
+                let x = bank.Kept { fresh: 1.0, until: 2.0, last: b.turn.to_f64(), tag: [7, 7], form: 3, bytes: [(b.turn % 256).to_u8(); 90].to_vec() }
+                bank.Engine.keep(answer_at(s), x) catch { bank.Refused { .. } => {
+                    // it may have been kept or not: what is there now is not known
+                    let _ = b.kept.remove(s)
+                    b.refused += 1
+                    continue
+                } }
+                b.kept.insert(s, b.turn)
+            }
+            4 => {
+                let s = t.pick(9)
+                let got = bank.Engine.get(answer_at(s)) catch { bank.Refused { .. } => continue }
+                if got is .Some(x) { if x.bytes != [(x.last.to_u64() % 256).to_u8(); 90].to_vec() || x.tag != [7u8, 7] || x.form != 3 { return false } }
+                // an answer may be lost, but one that is there is the last one kept
+                if got is .Some(x) { if b.kept.lookup(s) is .Some(turn) { if x.last != turn.to_f64() { return false } } }
+            }
+            _ => {
+                if t.pick(4) == 0 {
+                    let s = t.pick(9)
+                    bank.Engine.let_go(0, .Some(answer_at(s).section)) catch { bank.Refused { .. } => continue }
+                    let _ = b.kept.remove(s)
+                    if (bank.Engine.get(answer_at(s)) catch { bank.Refused { .. } => .None }) is .Some(_) { return false }
+                } else { let _ = bank.Engine.upkeep() catch { bank.Refused { .. } => false } }
+            }
+        }
+    }
+    true
+}
+
+/// After it was killed and opened again, and left in peace: every change it called safe is there, those it wasn't sure of came all together or not at all, in their order, and what it
+/// says it holds is what it gives.
+pub fn Book.after(mut b: Book) -> bool needs { bank.Engine } fails { bank.Refused } {
+    let now = found()?
+    let ok = now == b.state(b.safe)
+    let n = b.safe
+    for m in b.maybe { if now == b.state(m) {
+        ok = true
+        n = m
+    } }
+    if !ok { return false }
+    // whatever it is now is where the next life begins
+    b.said.truncate(n)
+    b.safe = n
+    b.maybe.clear()
+    b.kept.clear()
+    let held: u64 = 0
+    let step: u64 = 0
+    loop {
+        let some = bank.Engine.held(0, step)?
+        if some is .Some(more) { for h in more {
+            held += 1
+            if bank.Engine.get(h.key)? is .Some(x) { if x.bytes.len() != h.bytes || x.last != h.last || x.until != h.until { return false } } else { return false }
+        } } else { break }
+        step += 1
+    }
+    let there: u64 = 0
+    for s in 0..9u64 { if bank.Engine.get(answer_at(s))? is .Some(_) { there += 1 } }
+    held == there
+}

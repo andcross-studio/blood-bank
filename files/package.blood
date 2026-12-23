@@ -1,0 +1,2 @@
+/// `bank.files`: an engine of plain files, in a folder of its own.
+Package { name: "bank.files", src: ".", caps: [.Fs], deps: [Dep { name: "bank" }], test_deps: [Dep { name: "bank.proof" }] }

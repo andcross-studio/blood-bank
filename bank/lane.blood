@@ -1,0 +1,85 @@
+/// How things cross between the thread that draws and the one that works.
+///
+/// Neither side ever waits for the other. A `std.sync.Channel` wasn't used: its `try_recv` may spin or sleep while a sender
+/// that has claimed a place is still filling it, and that sender may be a background thread that has lost its core.
+/// Here one store publishes one word, so there is nothing half done to wait for.
+namespace bank
+
+/// One end of a one-way line of boxes, for one sender and one receiver. A box is a `std.hot` handle: a move, never a copy.
+pub linear struct Lane { priv cells: Shared<Vec<std.sync.Atomic<u64>>>, priv at: u64 }
+
+/// A line that holds `room` boxes: the sender's end and the receiver's.
+pub fn Lane.pair(room: u64) -> (Lane, Lane) requires room > 0 {
+    let cells = Shared.new<Vec<std.sync.Atomic<u64>>>(Vec.zeroed_atomic_u64(room))
+    let other = cells.share()
+    (Lane { cells: move cells, at: 0 }, Lane { cells: move other, at: 0 })
+}
+
+/// Sends a box. False when the line is full: the box is still the caller's.
+pub fn Lane.put(mut l: Lane, handle: u64) -> bool {
+    let at = l.at
+    let sent = l.cells.with { v =>
+        let c = v.view_of()
+        let i = at % c.len()
+        if std.sync.Atomic.load(c[i], .Acquire) != 0 {
+            false
+        } else {
+            std.sync.Atomic.store(c[i], handle, .Release)
+            true
+        }
+    }
+    if sent { l.at += 1 }
+    sent
+}
+
+/// The next box, or 0 when none has come.
+pub fn Lane.take(mut l: Lane) -> u64 {
+    let at = l.at
+    let handle = l.cells.with { v =>
+        let c = v.view_of()
+        let i = at % c.len()
+        let h = std.sync.Atomic.load(c[i], .Acquire)
+        if h != 0 { std.sync.Atomic.store(c[i], 0, .Release) }
+        h
+    }
+    if handle != 0 { l.at += 1 }
+    handle
+}
+
+/// All that is on the line, once the other end is gone.
+fn Lane.left(l: Lane) -> Vec<u64> {
+    l.cells.with { v =>
+        let c = v.view_of()
+        let out: Vec<u64> = []
+        for i in 0..c.len() {
+            let h = std.sync.Atomic.swap(c[i], 0, .AcqRel)
+            if h != 0 { out.push(h) }
+        }
+        out
+    }
+}
+
+pub fn Lane.close(move l: Lane) {
+    let Lane { cells, .. } = move l
+    Shared.release(move cells)
+}
+
+/// The latest value of something, from one writer to one reader. There are three boxes: the writer fills its own and swaps it for the one between, and the reader
+/// swaps too. Neither waits, and nothing is allocated. The reader tells a new one by its serial.
+pub linear struct Latest { priv between: Shared<std.sync.Atomic<u64>>, pub mine: u64 }
+
+pub fn Latest.pair() -> (Latest, Latest) {
+    let between = Shared.new_atomic<u64>(std.hot.box_new_shared<Wants>(Wants.none()))
+    let other = between.share()
+    (Latest { between: move between, mine: std.hot.box_new_shared<Wants>(Wants.none()) }, Latest { between: move other, mine: std.hot.box_new_shared<Wants>(Wants.none()) })
+}
+pub fn Latest.swap(mut l: Latest) {
+    let mine = l.mine
+    l.mine = l.between.with { a => std.sync.Atomic.swap(a, mine, .AcqRel) }
+}
+fn Latest.swap_out(l: Latest) -> u64 { l.between.with { a => std.sync.Atomic.swap(a, 0, .AcqRel) } }
+pub fn Latest.close(move l: Latest) {
+    let Latest { between, mine } = move l
+    let _ = std.hot.try_box_drop<Wants>(mine)
+    Shared.release_atomic(move between)
+}

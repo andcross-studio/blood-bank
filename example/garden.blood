@@ -1,0 +1,120 @@
+/// Run it twice: the first time its pages come from the network, the second from the device, and the notes are still there.
+namespace garden
+
+// ---------- the screens ----------
+
+const LIST: u32 = 0
+const PLANT: u32 = 1
+const NOTES: u32 = 2
+fn rules() -> Vec<bank.Rules> { [bank.Rules {}, bank.Rules {}, bank.Rules { records: true }] }
+
+/// The list: a line of the catalogue each, which opens that plant's page.
+fn list(mut d: bank.Desk<Text>, mut ui: Ui) {
+    let key = bank.Key { collection: LIST, section: 0 }
+    d.watch(key)
+    match d.read(key) {
+        .Here(t) | .Old(t) => { for i in 0..t.lines.len() { ui.opens(t.lines[i], bank.Key { collection: PLANT, section: i }) } }
+        .Not(a) => ui.waiting(a)
+    }
+}
+
+/// A plant's page, and the notes written on it.
+fn plant(mut d: bank.Desk<Text>, mut ui: Ui, n: u64) {
+    let (page, notes) = (bank.Key { collection: PLANT, section: n }, bank.Key { collection: NOTES, section: n })
+    d.watch(page)
+    d.watch(notes)
+    match d.read(page) { .Here(t) | .Old(t) => { for i in 0..t.lines.len() { ui.row(t.lines[i]) } }, .Not(a) => ui.waiting(a) }
+    if d.records(notes) is .Here(p) { for r in p.records { ui.row("note: ${std.text.from_utf8_slice(r.body) ?? ""}") } }
+    if ui.typed is .Some(note) { let _ = d.write(notes, bank.Id { hi: 0, lo: ui.now }, .Some(std.bytes.of_str(note))) }
+}
+
+// ---------- what a UI kit does once, for every screen ----------
+
+/// The rows of one frame. A row that opens something says so here, and nowhere else.
+struct Ui { rows: Vec<str>, openings: Vec<bank.Opening>, finger: Option<u64>, typed: Option<str>, now: u64 }
+fn Ui.row(mut ui: Ui, text: str) { ui.rows.push(text.clone()) }
+fn Ui.opens(mut ui: Ui, text: str, place: bank.Key) {
+    let y = ui.rows.len()
+    ui.openings.push(bank.Opening { key: place, x: 0.0, y: y.to_f32() * 40.0, w: 300.0, h: 40.0, touch: if ui.finger == .Some(y) { .Down } else { .None } })
+    ui.row(text)
+}
+/// The only thing that can draw a loading state, and it takes the store's word that there is something to wait for.
+fn Ui.waiting(mut ui: Ui, a: bank.Absent) { ui.row(match a.why() { .None => "…", .Some(.Offline) => "You are offline.", .Some(_) => "This can't be shown." }) }
+
+/// What `prepare` makes of a section's bytes, off the thread that draws.
+pub struct Text { pub lines: Vec<str> }
+fn prepare(_k: bank.Key, data: [u8]) -> Option<Text> { .Some(Text { lines: (std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None }).lines() }) }
+
+/// What is typed: something else when there is a note from another day.
+fn note(d: bank.Desk<Text>) -> str {
+    if d.records(bank.Key { collection: NOTES, section: 1 }) is .Here(p) { if p.records.len() > 0 { return "Watered, day ${p.records.len() + 1}." } }
+    "Water the ferns."
+}
+
+/// The list for a second once it has come, a finger on its second row, that plant's page, and a note typed there. `k` is how many frames the list has been there.
+fn frame(mut d: bank.Desk<Text>, k: u64, now: u64) -> Vec<str> {
+    let ui = Ui { rows: [], openings: [], finger: if k >= 114 && k < 120 { .Some(1) } else { .None }, typed: if k == 145 { .Some(note(d)) } else { .None }, now }
+    if k < 120 { list(mut d, mut ui) } else { plant(mut d, mut ui, 1) }
+    d.openings(ui.openings, 300.0, 600.0)
+    ui.rows
+}
+
+pub fn main() -> u8 needs { std.sys.Host } { provide { std.tasks.PoolTasks, bank.files.Files("garden-store") } { run() } }
+
+fn run() -> u8 needs { std.sys.Host, std.tasks.Tasks, bank.Engine } {
+    // five jobs that mostly wait, on however few cores
+    if std.tasks.Tasks.carrier_limit() < 5 {
+        std.sys.Stdio.eprintln("This needs five threads, and the system won't give them.")
+        return 1
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { std.sys.IoError { .. } => return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => return 1 }
+    scope {
+        let api = fork { serve(listener) }
+        let (i, k) = (0u64, 0u64)
+        let shown: Vec<str> = []
+        let started = std.sys.Clock.wall().ns.to_u64()
+        let _ = bank.rig.run<Text>(port, rules(), { k => "/${k.collection}/${k.section}" }, prepare) { mut d =>
+            let rows = frame(mut d, k, started + i)
+            if k > 0 || !(d.read(bank.Key { collection: LIST, section: 0 }) is .Not(_)) { k += 1 }
+            if rows != shown { std.sys.Stdio.eprintln("frame $i: ${std.text.join(rows, " | ")}") }
+            shown = move rows
+            i += 1
+            // done; or the list hasn't come in fifteen seconds
+            k < 185 && (k > 0 || i < 1800)
+        }
+        goodbye(port) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("the API has gone already") }
+        let _ = std.tasks.Task.join(move api)
+    }
+    0
+}
+
+// ---------- a made-up API, a fifth of a second slow ----------
+
+const NAMES: [str; 4] = ["Hart's-tongue fern", "Bearded iris", "Lamb's ear", "Sea holly"]
+
+fn serve(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let more = try { answer(listener)? } catch { std.sys.IoError { .. } => true }
+        if !more { break }
+    }
+}
+fn answer(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(fd, mut rx)?
+    let asked = std.text.from_utf8_slice(rx.view_of()) catch { std.Malformed { .. } => return true }
+    if asked.starts_with("GET /goodbye") || asked.len() < 8 { return false }
+    std.sys.Clock.sleep(std.time.millis(200))
+    let n = (asked.byte(7) - '0').to_u64()
+    let body = if asked.byte(5) == '0' { std.text.join(NAMES.to_vec(), "\n") } else { "${NAMES[n % 4]}\nLikes shade, or sun, or neither." }
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nETag: \"1\"\r\nX-Fresh-Seconds: 60\r\nX-Keep-Seconds: 86400\r\nContent-Length: ${body.len()}\r\n\r\n$body"))?
+    true
+}
+fn goodbye(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, b"GET /goodbye HTTP/1.1\r\n\r\n")?
+}

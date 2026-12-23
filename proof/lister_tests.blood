@@ -1,0 +1,239 @@
+/// Lists put through a made-up life, against a plain copy of what was written: each frame what is in the window is true, and left in peace the window is the right one.
+namespace bank.proof
+
+const SHELF: bank.Key = bank.Key { collection: 2, section: 0 }
+const SPREAD: u64 = 4
+
+/// A record of these tests: its order, its kinds and a number for its text.
+@derive(Copy, Eq)
+struct Leaf { key: u64, id: u64, order: u64, kinds: u64, text: u64 }
+fn text(n: u64) -> str { "leaf ${["ash", "oak", "elm", "fir"][n % 4]} ${["red", "old", "wet"][n % 3]}" }
+fn leaf(k: bank.Key, id: bank.Id, body: [u8]) -> Leaf { Leaf { key: k.word(), id: id.lo, order: std.bytes.load_u64_le(body, 0), kinds: std.bytes.load_u64_le(body, 8), text: std.bytes.load_u64_le(body, 16) } }
+/// One whose kinds are 0 is a deleted record, kept.
+fn sift(k: bank.Key, id: bank.Id, body: [u8]) -> Option<bank.Sifted> {
+    let l = leaf(k, id, body)
+    if l.kinds == 0 { .None } else { .Some(bank.Sifted { order: l.order.to_i64(), kinds: l.kinds, find: text(l.text) }) }
+}
+
+linear struct Shelf { d: bank.Desk<Made>, c: bank.Clerk<Made>, now: f64, all: Vec<Leaf>, drawn: u64 }
+fn shelf() -> Shelf {
+    let (d, till) = bank.open<Made>()
+    let c = bank.Clerk.new<Made>(move till, [bank.Rules { records: true }, bank.Rules { records: true }, bank.Rules { list: true, hold: 1 }])
+    c.list(2, [0, 1], SPREAD)
+    Shelf { d: move d, c: move c, now: 0.0, all: [], drawn: 0 }
+}
+fn Shelf.close(move s: Shelf) {
+    let Shelf { d, c, .. } = move s
+    d.close()
+    c.close()
+}
+fn home(id: u64) -> bank.Key { bank.Key { collection: (id % 2).to_u32(), section: id % SPREAD } }
+fn Shelf.write(mut s: Shelf, l: Leaf) {
+    s.all.retain { x => x.id != l.id }
+    if l.kinds > 0 { s.all.push(l) }
+    let _ = s.d.write(home(l.id), bank.Id { hi: 0, lo: l.id }, .Some(words([l.order, l.kinds, l.text])))
+}
+/// A frame: what has come is taken in, `ask` is shown, and the clerk has some turns, or none.
+fn Shelf.frame(mut s: Shelf, ask: bank.Ask, turns: u64) needs { bank.Engine, bank.Wire } {
+    s.now += FRAME
+    let _ = s.d.turn(s.now, 4)
+    s.d.ask(SHELF, ask.clone())
+    let n: u64 = 0
+    s.d.lists(sift, { k, _id, b, fit =>
+        n += 1
+        Made { word: std.bytes.load_u64_le(b, 16) + k.word() * 0, version: fit }
+    })
+    for _ in 0..turns {
+        let rest = s.c.turn(s.now, s.now, prepare)
+        rest = s.c.lists(rest, s.now, sift, { k, _id, b, fit =>
+            n += 1
+            Made { word: std.bytes.load_u64_le(b, 16) + k.word() * 0, version: fit }
+        })
+        if rest.due > s.now { break }
+    }
+    s.drawn += n
+}
+fn earlier(a: Leaf, b: Leaf) -> bool { a.order < b.order || a.order == b.order && a.id < b.id }
+fn fits_ask(a: bank.Ask, l: Leaf) -> bool {
+    if a.kinds != 0 && a.kinds & l.kinds == 0 { return false }
+    for w in std.text.split(a.find, " ") { if w.len() > 0 && !text(l.text).contains(w) { return false } }
+    true
+}
+/// Whether all that the window shows is so: each row as last written, drawn from that, matching what was asked, in order.
+fn Shelf.true_now(s: Shelf) -> bool {
+    let ok = true
+    match s.d.rows(SHELF) {
+        .Here(r) | .Old(r) => {
+            for i in 0..r.rows.len() {
+                let x = leaf(r.rows[i].key, r.rows[i].id, r.rows[i].body)
+                ok = ok && s.all.contains(x) && fits_ask(r.ask, x) && home(x.id).word() == x.key
+                if r.rows[i].made is .Some(m) { ok = ok && m.word == x.text && m.version == r.ask.fit } else { ok = false }
+                if i > 0 { ok = ok && earlier(leaf(r.rows[i - 1].key, r.rows[i - 1].id, r.rows[i - 1].body), x) }
+            }
+        }
+        .Not(_) => {}
+    }
+    ok
+}
+/// Whether the window is the one asked for, whole.
+fn Shelf.right(s: Shelf, a: bank.Ask) -> bool {
+    let want: Vec<Leaf> = [l for l in s.all if fits_ask(a, l)]
+    want.sort_by { (x: Leaf, y: Leaf) -> std.Ordering => if earlier(x, y) { .Less } else { .Greater } }
+    let .Here(r) = s.d.rows(SHELF) else { return false }
+    if r.matched != want.len() || r.all != s.all.len() || r.first + r.rows.len() > want.len() { return false }
+    for i in 0..r.rows.len() { if r.rows[i].id.lo != want[r.first + i].id { return false } }
+    // all the rows asked for are there, counted from the one that stays, wherever it is now
+    let from = a.from
+    if a.stay is .Some(x) {
+        let at = want.fold(0u64) { n, l => if l.order.to_i64() < x.order || l.order.to_i64() == x.order && l.id < x.id.lo { n + 1 } else { n } }
+        from = if from + at > x.was { from + at - x.was } else { 0 }
+    }
+    (from >= r.first || r.rows.len() == want.len()) && r.first + r.rows.len() >= std.num.min<u64>(from + a.count, want.len()) && r.rows.len() <= 2 * a.count + 1
+}
+
+test "a list is true in every frame, and right when left in peace" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let m = memory()
+    provide { InMemory(m), Noted, Line } {
+        let s = shelf()
+        let a = bank.Ask { count: 12 }
+        let ok = true
+        for life in 0..3u64 {
+            for _ in 0..250u64 {
+                for _ in 0..t.pick(4) {
+                    let old = s.all.len() > 0 && t.bool()
+                    let id = if old { s.all[t.pick(s.all.len())].id } else { t.pick(120) }
+                    s.write(Leaf { key: home(id).word(), id, order: t.pick(40), kinds: t.pick(4), text: t.pick(12) })
+                }
+                match t.pick(12) {
+                    0 => a.kinds = t.pick(4),
+                    1 => a.find = ["", "oak", "wet", "ld  ash", "none such"][t.pick(5)].clone(),
+                    2 | 3 => {
+                        a.from = t.pick(130)
+                        a.stay = .None
+                    }
+                    4 | 5 => {
+                        a.from = t.pick(130)
+                        a.stay = .Some(bank.Stay { order: t.pick(40).to_i64(), id: bank.Id { hi: 0, lo: t.pick(120) }, was: a.from + t.pick(12) })
+                    }
+                    6 => s.d.fit(t.pick(3)),
+                    7 => Shared.with_mutex(m) { mut x => x.odds = t.pick(4) },
+                    _ => {}
+                }
+                s.frame(a, t.pick(4))
+                ok = ok && s.true_now()
+            }
+            Shared.with_mutex(m) { mut x => x.odds = 0 }
+            // the longest pause after a refusal is 32 seconds
+            s.now += 40.0
+            for _ in 0..60u64 { s.frame(a, 6) }
+            ok = ok && s.true_now() && s.right(a)
+            if life < 2 {
+                // closed, and opened on what was kept
+                let was = std.mem.take<Vec<Leaf>>(mut s.all)
+                s.close()
+                s = shelf()
+                s.all = was
+            }
+        }
+        s.close()
+        assert ok
+    }
+    Shared.release_mutex(move m)
+}
+
+test "a change draws one row on each side, whatever the list's length; and a deletion shows in its own frame" {
+    let m = memory()
+    provide { InMemory(m), Noted, Line } {
+        let s = shelf()
+        for i in 0..2000u64 { s.write(Leaf { key: home(i).word(), id: i, order: i, kinds: 1, text: i % 12 }) }
+        let a = bank.Ask { from: 980, count: 40 }
+        for _ in 0..30u64 { s.frame(a, 6) }
+        expect(s.right(a))
+        let was = s.drawn
+        s.write(Leaf { key: home(1003).word(), id: 1003, order: 1003, kinds: 1, text: 5 })
+        for _ in 0..10u64 { s.frame(a, 6) }
+        expect(s.right(a) && s.true_now() && s.drawn == was + 2)
+        s.write(Leaf { key: home(1003).word(), id: 1003, order: 0, kinds: 0, text: 0 })
+        s.frame(a, 0)
+        if s.d.rows(SHELF) is .Here(r) { expect(r.find(bank.Id { hi: 0, lo: 1003 }) is .None && r.all == 1999) } else { expect(false) }
+        // and the one put back
+        s.write(Leaf { key: home(1003).word(), id: 1003, order: 1003, kinds: 1, text: 5 })
+        s.frame(a, 0)
+        if s.d.rows(SHELF) is .Here(r) { expect(r.find(bank.Id { hi: 0, lo: 1003 }) is .Some(_) && r.all == 2000) } else { expect(false) }
+        s.close()
+    }
+    Shared.release_mutex(move m)
+}
+
+test "what is written in one frame is saved together, however far behind the clerk is" {
+    let m = memory()
+    provide { InMemory(m), Noted, Line } {
+        let (d, till) = bank.open<Made>()
+        let c = bank.Clerk.new<Made>(move till, [bank.Rules { records: true }])
+        for i in 0..200u64 {
+            let _ = d.turn(i.to_f64(), 4)
+            for id in 0..3u64 { let _ = d.write(bank.Key { collection: 0, section: id }, bank.Id { hi: 0, lo: i }, .Some(words([i]))) }
+        }
+        let _ = c.turn(1.0, 1.0, prepare)
+        let n: Vec<u64> = []
+        for id in 0..3u64 { n.push((bank.Engine.records(bank.Key { collection: 0, section: id }) catch { bank.Refused { .. } => bank.Page { records: [] } }).records.len()) }
+        expect(n[0] > 0 && n[0] < 200 && n[0] == n[1] && n[1] == n[2])
+        d.close()
+        c.close()
+    }
+    Shared.release_mutex(move m)
+}
+
+test "a thrown list asks by number, a still one by its row, and a short scroll asks for nothing" {
+    let m = memory()
+    provide { InMemory(m), Noted, Line } {
+        let s = shelf()
+        for i in 0..2000u64 { s.write(Leaf { key: home(i).word(), id: i, order: i + 10, kinds: 1, text: i % 12 }) }
+        let a = bank.Ask { from: 1500, count: 40 }
+        for _ in 0..30u64 { s.frame(a, 6) }
+        if s.d.rows(SHELF) is .Here(r) { expect(r.first == 1480 && r.rows.len() == 80) } else { expect(false) }
+        // fifteen rows further, one a frame: nothing is drawn
+        let was = s.drawn
+        for i in 0..15u64 {
+            a.from = 1500 + i
+            s.frame(a, 6)
+        }
+        expect(s.drawn == was)
+        // a hundred rows come above. The row at 1510 is asked for by itself, and its neighbours are the same
+        a.from = 1500
+        a.stay = .Some(bank.Stay { order: 1520, id: bank.Id { hi: 0, lo: 1510 }, was: 1510 })
+        for i in 0..100u64 { s.write(Leaf { key: home(5000 + i).word(), id: 5000 + i, order: 1, kinds: 1, text: 3 }) }
+        for _ in 0..10u64 { s.frame(a, 6) }
+        expect(s.right(a))
+        if s.d.rows(SHELF) is .Here(r) { expect(r.rows[1610 - r.first].id.lo == 1510) } else { expect(false) }
+        s.close()
+    }
+    Shared.release_mutex(move m)
+}
+
+test "a list made ready before it is opened is drawn for the screen it will be on, and for another once that changes" {
+    let m = memory()
+    provide { InMemory(m), Noted, Line } {
+        let s = shelf()
+        for i in 0..200u64 { s.write(Leaf { key: home(i).word(), id: i, order: i, kinds: 1, text: i % 12 }) }
+        for i in 0..40u64 {
+            s.now += FRAME
+            let _ = s.d.turn(s.now, 4)
+            s.d.fit(if i < 20 { 440 } else { 900 })
+            // only a button that leads to it is in view
+            s.d.openings([bank.Opening { key: SHELF, x: 0.0, y: 0.0, w: 300.0, h: 40.0, touch: .None }], 300.0, 600.0)
+            for _ in 0..6u64 {
+                let rest = s.c.turn(s.now, s.now, prepare)
+                rest = s.c.lists(rest, s.now, sift, { _k, _id, b, fit => Made { word: std.bytes.load_u64_le(b, 16), version: fit } })
+                if rest.due > s.now { break }
+            }
+        }
+        // opened: right in its first frame
+        s.frame(bank.Ask {}, 0)
+        if s.d.rows(SHELF) is .Here(r) { for x in r.rows { if x.made is .Some(v) { expect(v.version == 900) } } } else { expect(false) }
+        expect(s.true_now() && s.right(bank.Ask {}))
+        s.close()
+    }
+    Shared.release_mutex(move m)
+}

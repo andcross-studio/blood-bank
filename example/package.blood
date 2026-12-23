@@ -1,0 +1,8 @@
+/// A garden catalogue: a list, the page each row opens, and notes of your own that outlast the program.
+Package {
+    name: "garden"
+    src: "."
+    entry: "garden.main"
+    caps: [.Fs, .Net, .Clock, .Scheduler, .Stdio, .Env, .Process, .Random, .Tty]
+    deps: [Dep { name: "bank" }, Dep { name: "bank.files", caps: [.Fs] }, Dep { name: "bank.rig", caps: [.Net, .Clock, .Scheduler] }]
+}

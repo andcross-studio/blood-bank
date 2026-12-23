@@ -1,0 +1,2 @@
+/// Blood Bank. Pure: no files, no network, no clock, no threads, no C. What it needs of the world comes in through two ports: `Engine`, where things are kept, and `Wire`, the network.
+Package { name: "bank", src: ".", caps: [] }

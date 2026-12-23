@@ -1,0 +1,211 @@
+/// Is the guesser worth its lines? A reader at human speed: a list flung and paused over, a row tapped, its screen read, and back; and a page of 200 words, one of them touched.
+/// How often does a screen's first frame have what it needs, how long is the wait when it hasn't, and what is fetched and never used?
+namespace bank.proof
+
+const HEADS: u32 = 0
+const BODIES: u32 = 1
+const TERMS: u32 = 2
+const HEAD_BYTES: u64 = 1500
+const BODY_BYTES: u64 = 9000
+const TERM_BYTES: u64 = 12000
+const ROWS: u64 = 300
+const VIEW: u64 = 9
+const TERMS_IN_VIEW: u64 = 200
+const FRAME: f64 = 0.0166667
+
+@derive(Copy, Eq)
+enum Net { Good, Poor, None }
+fn name(n: Net) -> str { match n { .Good => "good", .Poor => "poor", .None => "none" } }
+fn weight(word: u64) -> u64 { match bank.Key.of(word).collection { HEADS => HEAD_BYTES, BODIES => BODY_BYTES, _ => TERM_BYTES } }
+/// One section in twenty has changed by the second day.
+fn version(word: u64, day: u64) -> u64 { if day == 2 && word % 20 == 0 { 2 } else { 1 } }
+
+struct Trip {
+    budget: u64, net: Net, now: f64, wall: f64, day: u64
+    /// Requests out, and when the line is next free: answers share it.
+    flights: Vec<Flight> = [], line: f64 = 0.0
+    came: Set<u64> = Set.new<u64>(), used: Set<u64> = Set.new<u64>()
+    /// Screens opened; whole in their first frame; and of those whose row had been in view for half a second, the same.
+    opened: u64 = 0, whole: u64 = 0, seen: u64 = 0, seen_whole: u64 = 0, bytes: u64 = 0, wasted: u64 = 0
+    /// Milliseconds from the touch to all of the first frame, each time.
+    waits: Vec<u64> = []
+    /// The network's own chance, so that the same hand goes the same way on any network.
+    chance: std.Tape
+}
+
+fn Trip.frame(mut w: Trip, mut d: bank.Desk<Made>, mut c: bank.Clerk<Made>, watched: [bank.Key], rows: [bank.Opening]) needs { bank.Engine, bank.Wire, Calls } {
+    w.now += FRAME
+    w.wall += FRAME
+    let _ = d.turn(w.wall, 4)
+    for k in watched { d.watch(k) }
+    d.openings(rows, 390.0, 540.0)
+    for x in Calls.all() {
+        match x {
+            .Ask { ticket, key, tag } => {
+                let wait = match w.net { .Good => 0.06 + w.chance.pick(160).to_f64() * 0.001, .Poor => 0.5 + w.chance.pick(2000).to_f64() * 0.001, .None => 0.02 }
+                // three megabytes a second, or an eighth of one
+                let takes = if tag == version(key, w.day) { 0.0 } else { weight(key).to_f64() / if w.net == .Poor { 125000.0 } else { 3000000.0 } }
+                w.line = std.f64.max(w.line, w.now + wait) + takes
+                w.flights.push(Flight { ticket, key, tag, at: w.line })
+            }
+            .Cancel { ticket } => w.flights.retain { f => f.ticket != ticket }
+        }
+    }
+    let now = w.now
+    let due: Vec<Flight> = [f for f in w.flights if f.at <= now]
+    w.flights.retain { f => f.at > now }
+    for f in due {
+        let v = version(f.key, w.day)
+        c.answer(if w.net == .None { bank.Answer { ticket: f.ticket, reply: .Offline } } else if w.net == .Poor && w.chance.pick(12) == 0 { bank.Answer { ticket: f.ticket, reply: .Failed } } else if f.tag == v {
+            bank.Answer { ticket: f.ticket, reply: .Same, fresh: 3600.0, keep: 9000000.0 }
+        } else {
+            w.bytes += weight(f.key)
+            let _ = w.came.insert(f.key)
+            let body = words([f.key, v])
+            for _ in 0..weight(f.key) / 8 - 2 { body.append_copy([0u8, 0, 0, 0, 0, 0, 0, 0].to_vec()) }
+            bank.Answer { ticket: f.ticket, reply: .Came, fresh: 3600.0, keep: 9000000.0, tag: words([v]), bytes: move body }
+        }, w.now, w.wall)
+    }
+    // a turn takes a few milliseconds at most, so several fit a frame
+    for _ in 0..4u64 { if c.turn(w.now, w.wall, prepare).due > w.now { break } }
+}
+
+fn trip_rules() -> Vec<bank.Rules> { [bank.Rules { hold: 40, flight: 10 }, bank.Rules { hold: 6 }, bank.Rules { hold: 70, flight: 6 }] }
+
+/// Touches one of `rows`, lifts 100 ms later, and stays on what it opened until it is whole and has been read a while. `first` is what the first frame needs, `rest` what comes after.
+fn Trip.open(mut w: Trip, mut d: bank.Desk<Made>, mut c: bank.Clerk<Made>, mut rows: Vec<bank.Opening>, i: u64, first: bank.Key, rest: [bank.Key]) -> bool needs { bank.Engine, bank.Wire, Calls } {
+    let touched = w.now
+    rows[i].touch = .Down
+    let whole = false
+    let there = false
+    let _ = w.used.insert(first.word())
+    for n in 0..1500u64 {
+        // the finger lifts, and this is the screen's first frame
+        if n == 6 {
+            w.opened += 1
+            whole = made(d, first) is .Some(_)
+            if whole { w.whole += 1 }
+        }
+        if !there && made(d, first) is .Some(_) {
+            there = true
+            w.waits.push(((w.now - touched) * 1000.0).to_u64())
+        }
+        if there && n > 150 { break }
+        if n < 6 { w.frame(mut d, mut c, [], rows) } else {
+            for r in rest { let _ = w.used.insert(r.word()) }
+            let both: Vec<bank.Key> = [first]
+            for r in rest { both.push(r) }
+            w.frame(mut d, mut c, both, [])
+        }
+    }
+    if !there { w.waits.push(25000) }
+    rows[i].touch = .None
+    whole
+}
+fn Trip.end(mut w: Trip) { for word in w.came.items_view() { if !w.used.contains(word) { w.wasted += weight(word) } } }
+
+fn Trip.list(mut w: Trip, visits: u64, mut t: std.Tape) needs { bank.Engine, bank.Wire, Calls } {
+    let (d, till) = bank.open<Made>()
+    let c = bank.Clerk.new<Made>(move till, trip_rules())
+    c.budget = w.budget
+    let top: u64 = 0
+    // since when each row has been in view, or 0
+    let since: Vec<f64> = [0.0f64; 300].to_vec()
+    let rows: Vec<bank.Opening> = []
+    for _ in 0..visits {
+        for _ in 0..1 + t.pick(3) {
+            let to = std.num.min<u64>(ROWS - VIEW, if t.pick(4) == 0 { top.saturating_sub(3 + t.pick(12)) } else { top + 3 + t.pick(22) })
+            for i in 0..55 + t.pick(70) {
+                if i < 30 && top != to { top = if to > top { top + 1 + (to - top) / 8 } else { top - 1 - (top - to) / 8 } }
+                for r in 0..ROWS { if r < top || r >= top + VIEW { since[r] = 0.0 } else if since[r] == 0.0 { since[r] = w.now } }
+                rows.clear()
+                for r in 0..VIEW { rows.push(bank.Opening { key: bank.Key { collection: HEADS, section: top + r }, x: 0.0, y: r.to_f32() * 60.0, w: 390.0, h: 60.0, touch: .None }) }
+                w.frame(mut d, mut c, [], rows)
+            }
+        }
+        let i = t.pick(VIEW)
+        let long = w.now - since[top + i] >= 0.5
+        let whole = w.open(mut d, mut c, mut rows, i, bank.Key { collection: HEADS, section: top + i }, [bank.Key { collection: BODIES, section: top + i }])
+        if long {
+            w.seen += 1
+            if whole { w.seen_whole += 1 }
+        }
+    }
+    w.end()
+    d.close()
+    c.close()
+}
+
+fn Trip.page(mut w: Trip, taps: u64, mut t: std.Tape) needs { bank.Engine, bank.Wire, Calls } {
+    let (d, till) = bank.open<Made>()
+    let c = bank.Clerk.new<Made>(move till, trip_rules())
+    c.budget = w.budget
+    let rows: Vec<bank.Opening> = []
+    for i in 0..TERMS_IN_VIEW { rows.push(bank.Opening { key: bank.Key { collection: TERMS, section: i }, x: (i % 8).to_f32() * 48.0, y: (i / 8).to_f32() * 21.0, w: 46.0, h: 20.0, touch: .None }) }
+    for _ in 0..taps {
+        for _ in 0..100 + t.pick(200) { w.frame(mut d, mut c, [], rows) }
+        let i = t.pick(TERMS_IN_VIEW)
+        let _ = w.open(mut d, mut c, mut rows, i, bank.Key { collection: TERMS, section: i }, [])
+    }
+    w.end()
+    d.close()
+    c.close()
+}
+
+fn Trip.say(w: Trip, what: str, mut out: Vec<str>) {
+    let waits = std.bytes.Bytes.new()
+    for x in w.waits {
+        waits.push_u64(x)
+        waits.push_str(" ")
+    }
+    out.push("$what ${name(w.net)} budget ${w.budget} opened ${w.opened} whole ${w.whole} seen ${w.seen} seen_whole ${w.seen_whole} bytes ${w.bytes} wasted ${w.wasted} waits ${waits.to_str() ?? ""}")
+}
+
+test "a screen's first frame has its content" (seed: u64) {
+    let short: u64 = 0
+    let out: Vec<str> = []
+    for net in [Net.Good, Net.Poor, Net.None] {
+        for second in [false, true] {
+            let m = memory()
+            provide { InMemory(m), Noted, Line } {
+                let t = std.tape.fresh(seed)
+                if second {
+                    // yesterday, on a good network, the same way through
+                    let first = Trip { budget: bank.guesser.BUDGET, net: .Good, now: 0.0, wall: 1800000000.0, day: 1, chance: std.tape.fresh(seed + 100) }
+                    first.list(6, mut t)
+                    t = std.tape.fresh(seed)
+                }
+                let w = Trip { budget: bank.guesser.BUDGET, net, now: 1000.0, wall: 1800090000.0, day: if second { 2 } else { 1 }, chance: std.tape.fresh(seed + 200) }
+                w.list(6, mut t)
+                w.say(if second { "AGAIN" } else { "FIRST" }, mut out)
+                // in view for half a second on a good network, or opened before on any
+                if (net == .Good || second && net == .None) && w.seen_whole < w.seen { short += 1 }
+            }
+            Shared.release_mutex(move m)
+        }
+    }
+    provide { std.sys.SystemStdio } { for l in out { std.sys.Stdio.eprintln(l) } }
+    assert short == 0
+}
+
+test "what a budget for guesses buys" (seed: u64) {
+    let out: Vec<str> = []
+    for budget in [0u64, 8192, 65536, 262144, 100000000] {
+        for net in [Net.Good, Net.Poor] {
+            let m = memory()
+            provide { InMemory(m), Noted, Line } {
+                let t = std.tape.fresh(seed)
+                let w = Trip { budget, net, now: 0.0, wall: 1800000000.0, day: 1, chance: std.tape.fresh(seed + 100) }
+                w.list(5, mut t)
+                w.say("ROWS", mut out)
+                let s = Trip { budget, net, now: 0.0, wall: 1800000000.0, day: 1, chance: std.tape.fresh(seed + 100) }
+                s.page(4, mut t)
+                s.say("WORDS", mut out)
+                assert w.opened == 5 && s.opened == 4
+                if budget == 0 { assert w.wasted + s.wasted == 0 }
+            }
+            Shared.release_mutex(move m)
+        }
+    }
+    provide { std.sys.SystemStdio } { for l in out { std.sys.Stdio.eprintln(l) } }
+}

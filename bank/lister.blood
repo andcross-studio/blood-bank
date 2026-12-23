@@ -1,0 +1,229 @@
+/// Lists of records: sorted, filtered and made ready off the drawing thread. The UI has a window of rows; the clerk has the whole list. Without this file everything else works.
+///
+/// The app gives two pure functions. `sift` says where a record stands, once for each; `draw` makes a row ready, only for those in the window. A change alters one row on either
+/// side: the UI puts it in its window in the same frame, and the clerk sends a window in which only what is new has been drawn again.
+namespace bank
+
+/// A row that stays where it is on the screen: its order and id, so that it has a place even when its record is gone, and the number it had when this was asked.
+@derive(Copy, Eq)
+pub struct Stay { pub order: i64, pub id: Id, pub was: u64 }
+
+/// What a screen shows of a list: the kinds, any of whose bits will do (0 for all); the words, each of which must be somewhere in a row's text; which rows, by number, `count` of them
+/// beginning at `from`.
+///
+/// Numbers are only a guess when rows come and go. With `stay`, the rows are counted from that one, wherever it now is; without, as after a long throw, they are taken as they are.
+@derive(Eq)
+pub struct Ask { pub kinds: u64 = 0, pub find: str = "", pub from: u64 = 0, pub count: u64 = 60, pub stay: Option<Stay> = .None, fit: u64 = 0, lost: u64 = 0 }
+
+/// Where a record stands: lowest order first, its kinds as bits, and the text it is found by, folded as the asked words are.
+pub struct Sifted { pub order: i64, pub kinds: u64 = 0, pub find: str = "" }
+/// `made` is always there in what `Desk.rows` gives. A row is known by its id alone, so no two of a list's collections may have the same.
+pub struct Row<V> { pub key: Key, pub id: Id, pub order: i64, pub body: Vec<u8>, pub made: Option<V> }
+/// `matched` and `all` can be one too many for a frame or two after a change to a row outside the window: the UI can't tell it from a new one.
+/// A window: the ask it answers, which row of those that match is its first (it begins half of `count` before what was asked for, and ends as far after), how many match, how many there are, and all their kinds.
+pub struct Rows<V> { pub ask: Ask, pub first: u64, pub matched: u64, pub all: u64, pub kinds: u64, pub rows: Vec<Row<V>>, of: Vec<u32>, through: u64 = 0 }
+
+fn before(order: i64, id: Id, than: i64, other: Id) -> bool { order < than || order == than && id < other }
+fn Ask.same(a: Ask, b: Ask) -> bool { a.kinds == b.kinds && a.fit == b.fit && a.find == b.find }
+/// Where the rows asked for begin, now that the one that stays is at `at`.
+fn Ask.begins(a: Ask, at: u64) -> u64 { if a.stay is .Some(s) { if a.from + at > s.was { a.from + at - s.was } else { 0 } } else { a.from } }
+fn Ask.takes(a: Ask, words: [str], kinds: u64, find: str) -> bool {
+    if a.kinds != 0 && a.kinds & kinds == 0 { return false }
+    for w in words { if w.len() > 0 && !find.contains(w) { return false } }
+    true
+}
+fn Rows.index<V>(r: Rows<V>, id: Id) -> Option<u64> { r.rows.find_index { x => x.id == id } }
+pub fn Rows.find<V>(r: Rows<V>, id: Id) -> Option<view Row<V>> { if r.index(id) is .Some(i) { r.rows.get_view(i) } else { .None } }
+/// How many rows of the window come before a place.
+fn Rows.spot<V>(r: Rows<V>, order: i64, id: Id) -> u64 { r.rows.find_index({ x => !before(x.order, x.id, order, id) }) ?? r.rows.len() }
+
+// ---------- the UI's side ----------
+
+/// Says what rows are drawn for: a number that changes with the width, the size of the text, the language and whatever else a row's drawing depends on. One for all lists, said by the
+/// app's frame and not by its screens, so that a list made ready before anyone has opened it is drawn for the screen it will be on.
+pub fn Desk.fit<V>(mut d: Desk<V>, n: u64) {
+    if d.fit == n { return }
+    d.fit = n
+    for a in mut d.asks { a.1.fit = n }
+    d.moved = true
+}
+
+/// Says what is shown of a list, each frame, by whoever shows it.
+pub fn Desk.ask<V>(mut d: Desk<V>, list: Key, move a: Ask) {
+    d.watch(list)
+    // a screen that doesn't know yet how many there are asks for none, and is given a screenful
+    if a.count == 0 { a.count = 60 }
+    a.fit = d.fit
+    let word = list.word()
+    let i = d.asks.find_index { x => x.0 == word } ?? d.asks.len()
+    if i < d.asks.len() {
+        a.lost = d.asks[i].1.lost
+        if d.asks[i].1 == a || d.asks[i].1.same(a) && !d.short(word, a) { return }
+        d.asks[i] = (word, move a)
+    } else { d.asks.push((word, move a)) }
+    d.moved = true
+}
+/// Whether some of the rows asked for aren't in the window, though the list has them.
+fn Desk.short<V>(d: Desk<V>, word: u64, a: Ask) -> bool {
+    let s = d.slot(word)
+    if s != std.u64.MAX { if d.slots[s].goods is .Some(.Rows(r)) {
+        let from = a.begins(r.first + (if a.stay is .Some(x) { r.spot(x.order, x.id) } else { 0 }))
+        return from < r.first || std.num.min<u64>(from + a.count, r.matched) > r.first + r.rows.len()
+    } }
+    false
+}
+
+/// Reads a list. `Old` is what was asked for before, shown for the frame or two until the answer comes.
+pub fn Desk.rows<V>(d: Desk<V>, list: Key) -> Look<view Rows<V>> {
+    let i = d.slot(list.word())
+    if i != std.u64.MAX { if d.slots[i].goods is .Some(.Rows(r)) {
+        for x in d.asks { if x.0 == list.word() && !x.1.same(r.ask) { return .Old(r) } }
+        return .Here(r)
+    } }
+    .Not(d.absent(list.word()))
+}
+
+fn rows_of<V: std.Storable>(move goods: Option<Goods<V>>) -> Option<Rows<V>> { match move goods { .Some(.Rows(r)) => .Some(r), _ => .None } }
+
+/// Once a frame, after the screens have heard what was done and before they draw: puts what was written into the windows.
+pub fn Desk.lists<V: std.Storable>(mut d: Desk<V>, sift: (Key, Id, [u8]) -> Option<Sifted>, draw: (Key, Id, [u8], u64) -> V) {
+    if d.edits.len() == 0 { return }
+    for i in 0..d.slots.len() {
+        if !(d.slots[i].goods is .Some(.Rows(_))) { continue }
+        let .Some(r) = rows_of(std.mem.take<Option<Goods<V>>>(mut d.slots[i].goods)) else { continue }
+        for w in d.edits { if w.number > r.through {
+            r.through = w.number
+            if r.of.contains(w.key.collection) { r.edit(w, sift, draw) }
+        } }
+        d.slots[i].goods = .Some(.Rows(move r))
+    }
+}
+fn Rows.edit<V>(mut r: Rows<V>, w: Write, sift: (Key, Id, [u8]) -> Option<Sifted>, draw: (Key, Id, [u8], u64) -> V) {
+    if r.index(w.id) is .Some(i) {
+        let _ = r.rows.remove(i) catch { std.NotFound { .. } => return }
+        r.matched -= 1
+        r.all -= 1
+    }
+    let .Some(body) = w.body else { return }
+    let .Some(s) = sift(w.key, w.id, body) else { return }
+    r.all += 1
+    r.kinds = r.kinds | s.kinds
+    if !r.ask.takes(std.text.split(r.ask.find, " "), s.kinds, s.find) { return }
+    r.matched += 1
+    let at = r.spot(s.order, w.id)
+    // outside the window it is only counted
+    if at == 0 && r.first > 0 { r.first += 1 } else if at < r.rows.len() || r.first + at + 1 == r.matched {
+        r.rows.insert(at, Row<V> { key: w.key, id: w.id, order: s.order, body: body.clone(), made: .Some(draw(w.key, w.id, body, r.ask.fit)) }) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// A window has come. What the UI had drawn already was left out of it, and is moved over from the one it replaces.
+fn Desk.merge<V: std.Storable>(mut d: Desk<V>, mut e: Envelope<V>, mut was: Option<Goods<V>>) {
+    let .Some(r) = rows_of(std.mem.take<Option<Goods<V>>>(mut e.goods)) else { return }
+    r.through = e.through
+    let old = rows_of(std.mem.take<Option<Goods<V>>>(mut was))
+    let n = r.rows.len()
+    if move old is .Some(o) {
+        for i in 0..n { if r.rows[i].made is .None { if o.index(r.rows[i].id) is .Some(j) { r.rows[i].made = std.mem.take<Option<V>>(mut o.rows[j].made) } } }
+        was = .Some(.Rows(move o))
+    }
+    // one taken out here since, that is back: all are asked for again
+    r.rows.retain { x => x.made is .Some(_) }
+    if r.rows.len() < n { for i in 0..d.asks.len() { if d.asks[i].0 == e.key {
+        d.asks[i].1.lost += 1
+        d.moved = true
+    } } }
+    e.goods = .Some(.Rows(move r))
+}
+
+// ---------- the clerk's side ----------
+
+struct Item { key: Key, id: Id, order: i64, kinds: u64, find: str, body: Vec<u8> }
+/// A whole list. `step` is how many of its sections have been read. `sent` are the rows the UI has as they are now, `ask` what it was last answered, and `news` whether anything has changed since.
+pub struct Roll { list: Key, of: Vec<u32>, sections: u64, step: u64 = 0, items: Vec<Item> = [], heard: Vec<Write> = [], sent: Vec<Id> = [], ask: Ask = Ask {}, news: bool = true }
+
+/// Sections read in one turn.
+const STRIDE: u64 = 8
+
+/// Makes section 0 of `collection`, whose rules say `list`, the list of all records in the first `sections` sections of the collections `of`.
+pub fn Clerk.list<V>(mut c: Clerk<V>, collection: u32, move of: Vec<u32>, sections: u64) { c.rolls.push(Roll { list: Key { collection, section: 0 }, of: move of, sections }) }
+
+fn Roll.put(mut r: Roll, w: Write, sift: (Key, Id, [u8]) -> Option<Sifted>) {
+    r.sent.retain { x => x != w.id }
+    if r.items.find_index({ x => x.id == w.id }) is .Some(i) { let _ = r.items.remove(i) catch { std.NotFound { .. } => return } }
+    let .Some(body) = w.body else { return }
+    let .Some(s) = sift(w.key, w.id, body) else { return }
+    let at = r.items.find_index({ x => !before(x.order, x.id, s.order, w.id) }) ?? r.items.len()
+    r.items.insert(at, Item { key: w.key, id: w.id, order: s.order, kinds: s.kinds, find: s.find, body: body.clone() }) catch { std.NotFound { .. } => return }
+}
+
+fn Roll.window<V>(mut r: Roll, a: Ask, draw: (Key, Id, [u8], u64) -> V) -> Rows<V> {
+    let words = std.text.split(a.find, " ")
+    let hits: Vec<u64> = []
+    let (kinds, by) = (0u64, 0u64)
+    for i in 0..r.items.len() {
+        let x: view Item = r.items[i]
+        kinds = kinds | x.kinds
+        if !a.takes(words, x.kinds, x.find) { continue }
+        if a.stay is .Some(s) { if before(x.order, x.id, s.order, s.id) { by += 1 } }
+        hits.push(i)
+    }
+    // half as many again on either side, so that a short scroll asks for nothing
+    let begins = std.num.min<u64>(a.begins(by), if hits.len() > a.count { hits.len() - a.count } else { 0 })
+    let first = if begins > a.count / 2 { begins - a.count / 2 } else { 0 }
+    let rows: Vec<Row<V>> = []
+    for h in first..std.num.min<u64>(begins + a.count + a.count / 2, hits.len()) {
+        let x: view Item = r.items[hits[h]]
+        rows.push(Row<V> { key: x.key, id: x.id, order: x.order, body: x.body.clone(), made: if r.sent.contains(x.id) { .None } else { .Some(draw(x.key, x.id, x.body, a.fit)) } })
+    }
+    r.sent = [x.id for x in rows]
+    Rows<V> { ask: a.clone(), first, matched: hits.len(), all: r.items.len(), kinds, rows: move rows, of: r.of.clone() }
+}
+
+/// After each turn, with what it answered: reads what a list still lacks, a few sections at a time, takes in what has changed, and sends the window asked for.
+pub fn Clerk.lists<V: std.Portable + std.Storable>(mut c: Clerk<V>, rest: Rest, now: f64, sift: (Key, Id, [u8]) -> Option<Sifted>, draw: (Key, Id, [u8], u64) -> V) -> Rest needs { Engine } {
+    let out = rest
+    let rolls = std.mem.take<Vec<Roll>>(mut c.rolls)
+    for r in mut rolls { c.roll(mut r, mut out, now, sift, draw) }
+    c.rolls = move rolls
+    out
+}
+fn Clerk.roll<V: std.Portable + std.Storable>(mut c: Clerk<V>, mut r: Roll, mut out: Rest, now: f64, sift: (Key, Id, [u8]) -> Option<Sifted>, draw: (Key, Id, [u8], u64) -> V) needs { Engine } {
+    let word = r.list.word()
+    let wanted = c.need(word) is .Some(_)
+    if r.step == 0 && !wanted { return }
+    // what the engine hasn't taken yet; what comes from now on is heard
+    if r.step == 0 { r.heard = [w.clone() for w in c.writes if r.of.contains(w.key.collection)] }
+    let all = r.of.len() * r.sections
+    if r.step < all {
+        for _ in 0..std.num.min<u64>(STRIDE, all - r.step) {
+            let k = Key { collection: r.of[r.step / r.sections], section: r.step % r.sections }
+            // refused, it is asked again in a second
+            out.due = std.f64.min(now + 1.0, out.due)
+            let page = Engine.records(k) catch { Refused { why, .. } => {
+                c.refused = why
+                return
+            } }
+            for x in page.records { if sift(k, x.id, x.body) is .Some(s) { r.items.push(Item { key: k, id: x.id, order: s.order, kinds: s.kinds, find: s.find, body: x.body.clone() }) } }
+            r.step += 1
+        }
+        out.due = now
+        if r.step < all { return }
+        r.items.sort_by { (a: Item, b: Item) -> std.Ordering => if before(a.order, a.id, b.order, b.id) { .Less } else { .Greater } }
+    }
+    if r.heard.len() > 0 { r.news = true }
+    for w in std.mem.take<Vec<Write>>(mut r.heard) { r.put(w, sift) }
+    let a = Ask { fit: c.wants.fit }
+    for x in c.wants.asks { if x.0 == word { a = x.1.clone() } }
+    if c.hand(word) is .Some(h) {
+        if c.hands[h].leaving || !r.news && r.ask == a { return }
+        if r.ask.lost != a.lost || r.ask.fit != a.fit { r.sent.clear() }
+    } else if wanted { r.sent.clear() } else { return }
+    // the UI rings when there is room again
+    out.rang = true
+    if c.late.len() > 0 || !c.make_room(word) { return }
+    let rows = r.window(a, draw)
+    if c.send(Envelope<V> { word: .Here, key: word, fresh: NEVER, through: c.number, goods: .Some(.Rows(move rows)) }) { c.hold(word, NEVER, NEVER, now) }
+    r.ask = move a
+    r.news = false
+}

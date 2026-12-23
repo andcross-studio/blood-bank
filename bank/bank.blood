@@ -1,0 +1,346 @@
+/// What a screen meets. Four things: `read` a key, `write` a record, `watch` a key, and what can be opened, which its rows report by themselves
+/// (`openings`). All of it is the drawing thread's own: it never waits, and a frame neither allocates nor frees.
+namespace bank
+
+/// One section of one collection: what is read, fetched, held and kept as a whole.
+@derive(Copy, Eq, std.Hash, std.Ord)
+pub struct Key { pub collection: u32, pub section: u64 }
+
+pub const SECTIONS: u64 = 281474976710656
+/// A key in one word, never 0.
+pub fn Key.word(k: Key) -> u64 requires k.collection < 65535 && k.section < SECTIONS { (k.collection + 1).to_u64() << 48 | k.section }
+pub fn Key.of(word: u64) -> Key requires word >= SECTIONS { Key { collection: (word >> 48).to_u32() - 1, section: word % SECTIONS } }
+
+/// Later than any clock.
+pub const NEVER: f64 = 1.0e18
+
+/// What a collection allows: the app says, the store holds to it.
+@derive(Copy)
+pub struct Rules {
+    /// Its sections are pages of records written here. Otherwise they come from the network.
+    pub records: bool = false
+    /// Its section 0 is a list of other collections' records (`lister.blood`).
+    pub list: bool = false
+    /// Sections the UI may hold at once. It never has one more, not for a frame.
+    pub hold: u64 = 8
+    /// Requests out at once.
+    pub flight: u64 = 4
+    /// Whether it may be fetched on a guess. Not where each request has a price.
+    pub guess: bool = true
+    /// Whether answers may be kept on the device, and how many bytes of them. Past it, those needed longest ago go.
+    pub keep: bool = true
+    pub room: u64 = 67108864
+    /// The longest its source is believed: after so many seconds what is kept is compared with what is live, whatever was said of it.
+    pub check: f64 = 86400.0
+    /// The version of its bytes that this app reads. What is kept of another is fetched again.
+    pub form: u32 = 1
+    /// The wall-clock second after which nothing of it may be shown or kept. 0 withdraws it.
+    pub until: f64 = 1.0e18
+}
+
+/// Why a section hasn't come.
+@derive(Copy, Eq)
+pub enum Trouble { Failed, Offline, Gone, Unreadable, Disk }
+
+/// That something isn't here. Only the store can say so: no other package can make one.
+@derive(Copy)
+pub struct Absent { priv why: Option<Trouble> }
+/// Nothing while it is on its way.
+pub fn Absent.why(a: Absent) -> Option<Trouble> { a.why }
+
+/// What there is of a section, in the frame that asks. An `Old` one is shown while the source is asked whether it has changed.
+pub enum Look<T> { Here(T), Old(T), Not(Absent) }
+
+/// A record's own number: a UUID's two halves.
+@derive(Copy, Eq, std.Hash, std.Ord)
+pub struct Id { pub hi: u64, pub lo: u64 }
+pub struct Record { pub id: Id, pub body: Vec<u8> }
+/// A section of records, by rising id.
+pub struct Page { pub records: Vec<Record> }
+
+fn Page.place(p: Page, id: Id) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = p.records.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.records[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < p.records.len() && p.records[lo].id == id)
+}
+pub fn Page.find(p: Page, id: Id) -> Option<view Record> {
+    let (i, there) = p.place(id)
+    if there { p.records.get_view(i) } else { .None }
+}
+/// Puts a record in, in place of one that is there; with nothing, takes it out.
+pub fn Page.set(mut p: Page, id: Id, move body: Option<Vec<u8>>) {
+    let (i, there) = p.place(id)
+    match move body {
+        .Some(b) => { if there { p.records[i].body = b } else { p.records.insert(i, Record { id, body: b }) catch { std.NotFound { .. } => return } } }
+        .None => { if there { let _ = p.records.remove(i) catch { std.NotFound { .. } => return } } }
+    }
+}
+
+/// A change to a record, or with no body its removal; and its number among all made since the bank was opened.
+pub struct Write { pub number: u64, pub key: Key, pub id: Id, pub body: Option<Vec<u8>> }
+
+@derive(Copy, Eq)
+pub enum Touch { None, Near, Down }
+/// Something on the screen, or about to be, that opens: what its first frame needs, where it is (in points from the view's top left), and whether a finger is down on it,
+/// or a pointer or the focus near.
+@derive(Copy, Eq)
+pub struct Opening { pub key: Key, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub touch: Touch }
+
+/// What the UI wants now: what it watches, and what could be opened. Only the latest matters.
+pub struct Wants { pub serial: u64, pub watched: Vec<u64>, pub openings: Vec<Opening>, pub w: f32, pub h: f32, pub asks: Vec<(u64, Ask)>, pub fit: u64 }
+
+pub enum Goods<V> { Made(V), Records(Page), Rows(Rows<V>) }
+/// What the other thread has to say of a section.
+@derive(Copy, Eq)
+pub enum Word { Here, Same, Back, Not(Option<Trouble>), Saved, Stuck(bool) }
+/// `goods` has the UI's writes up to `through`. What it replaces goes back in it, to be freed over there.
+pub struct Envelope<V> { pub word: Word, pub key: u64, pub fresh: f64, pub through: u64, pub goods: Option<Goods<V>> }
+
+struct Slot<V> { key: u64, fresh: f64, goods: Option<Goods<V>> }
+/// A write the pages handed over may still lack.
+@derive(Copy)
+struct Owed { number: u64, key: u64, id: Id, gone: bool }
+
+/// The UI's end, and the other.
+pub linear struct Desk<V> {
+    slots: Vec<Slot<V>>, woes: Vec<(u64, Trouble)>
+    /// What was watched since the last turn, and what the other side was last told.
+    watched: Vec<u64>, told: Vec<u64>, openings: Vec<Opening>, view: (f32, f32), moved: bool, serial: u64
+    owed: Vec<Owed>, later: Vec<Write>, late: Vec<u64>
+    asks: Vec<(u64, Ask)>, edits: Vec<Write>, fit: u64
+    number: u64, saved: u64, stuck: Option<bool>, wall: f64
+    down: Lane, back: Lane, up: Lane, wants: Latest
+}
+pub linear struct Till<V> { pub down: Lane, pub back: Lane, pub up: Lane, pub wants: Latest, kind: Option<V> }
+
+/// Sections held at once over all collections: the rules' `hold`s may not add up to more.
+pub const SLOTS: u64 = 128
+
+pub fn Wants.none() -> Wants { Wants { serial: 0, watched: Vec.with_capacity<u64>(64), openings: Vec.with_capacity<Opening>(256), w: 0.0, h: 0.0, asks: [], fit: 0 } }
+
+/// Opens a bank: a few small allocations, and no file.
+pub fn open<V: std.Portable + std.Storable>() -> (Desk<V>, Till<V>) {
+    let (down, down_) = Lane.pair(64)
+    let (back_, back) = Lane.pair(128)
+    let (up_, up) = Lane.pair(64)
+    let (wants_, wants) = Latest.pair()
+    let slots: Vec<Slot<V>> = Vec.with_capacity<Slot<V>>(SLOTS)
+    for _ in 0..SLOTS { slots.push(Slot<V> { key: 0, fresh: 0.0, goods: .None }) }
+    let desk = Desk<V> {
+        slots: move slots, woes: Vec.with_capacity<(u64, Trouble)>(64)
+        watched: Vec.with_capacity<u64>(64), told: Vec.with_capacity<u64>(64), openings: Vec.with_capacity<Opening>(256), view: (0.0, 0.0), moved: false, serial: 0
+        owed: Vec.with_capacity<Owed>(64), later: [], late: Vec.with_capacity<u64>(64), asks: [], edits: [], fit: 0, number: 0, saved: 0, stuck: .None, wall: 0.0
+        down: move down_, back: move back_, up: move up_, wants: move wants_
+    }
+    (move desk, Till<V> { down: move down, back: move back, up: move up, wants: move wants, kind: .None })
+}
+
+// ---------- the four things ----------
+
+@inline
+fn Desk.slot<V>(d: Desk<V>, word: u64) -> u64 {
+    for i in 0..d.slots.len() { if d.slots[i].key == word { return i } }
+    std.u64.MAX
+}
+fn Desk.absent<V>(d: Desk<V>, word: u64) -> Absent {
+    for w in d.woes { if w.0 == word { return Absent { why: .Some(w.1) } } }
+    Absent { why: .None }
+}
+
+/// Reads a section: what the app's `prepare` made of its bytes.
+pub fn Desk.read<V>(d: Desk<V>, k: Key) -> Look<view V> {
+    let i = d.slot(k.word())
+    if i != std.u64.MAX { if d.slots[i].goods is .Some(.Made(v)) { return if d.wall >= d.slots[i].fresh { .Old(v) } else { .Here(v) } } }
+    .Not(d.absent(k.word()))
+}
+/// Reads a section of records, every change made here already in it.
+pub fn Desk.records<V>(d: Desk<V>, k: Key) -> Look<view Page> {
+    let i = d.slot(k.word())
+    if i != std.u64.MAX { if d.slots[i].goods is .Some(.Records(p)) { return .Here(p) } }
+    .Not(d.absent(k.word()))
+}
+
+/// Keeps a section here and up to date. Said each frame, by whoever shows it: what nobody says any more is let go. What is said first comes first.
+pub fn Desk.watch<V>(mut d: Desk<V>, k: Key) { if !d.watched.contains(k.word()) { d.watched.push(k.word()) } }
+
+/// Writes a record; with nothing, removes it. It shows at once, and is safe on the device when `saved` reaches the number this answers. What is written in one frame is saved together or not at all.
+pub fn Desk.write<V: std.Storable>(mut d: Desk<V>, k: Key, id: Id, move body: Option<Vec<u8>>) -> u64 {
+    d.number += 1
+    let i = d.slot(k.word())
+    if i != std.u64.MAX && d.slots[i].goods is .Some(.Records(_)) {
+        // taken out and put back: a match on it in place would change a copy
+        let page = records_of(std.mem.take<Option<Goods<V>>>(mut d.slots[i].goods))
+        page.set(id, body.clone())
+        d.slots[i].goods = .Some(.Records(move page))
+    }
+    d.owed.push(Owed { number: d.number, key: k.word(), id, gone: body is .None })
+    if d.asks.len() > 0 { d.edits.push(Write { number: d.number, key: k, id, body: body.clone() }) }
+    d.later.push(Write { number: d.number, key: k, id, body: move body })
+    d.number
+}
+
+fn records_of<V: std.Storable>(move goods: Option<Goods<V>>) -> Page { match move goods { .Some(.Records(p)) => p, _ => Page { records: [] } } }
+
+/// What can be opened from the screen, whose view is `w` by `h`. Whoever draws rows says it, not the screens; the same list again costs a comparison.
+pub fn Desk.openings<V>(mut d: Desk<V>, list: [Opening], w: f32, h: f32) {
+    if d.openings.view_of() == list && d.view == (w, h) { return }
+    d.openings.clear()
+    for o in list { d.openings.push(o) }
+    d.view = (w, h)
+    d.moved = true
+}
+
+/// The last write known to be safe. A host about to be stopped waits for it to reach `written`.
+pub fn Desk.saved<V>(d: Desk<V>) -> u64 { d.saved }
+pub fn Desk.written<V>(d: Desk<V>) -> u64 { d.number }
+/// Whether changes can't be saved, and if so whether the device is full. They are shown and tried again, but are lost if the app closes. Nothing once they are safe.
+pub fn Desk.stuck<V>(d: Desk<V>) -> Option<bool> { d.stuck }
+
+// ---------- once a frame ----------
+
+/// Once a frame, before the screens: takes in at most `most` things that have come, and tells the other side what has changed. True if it should be woken.
+pub fn Desk.turn<V: std.Portable + std.Storable>(mut d: Desk<V>, wall: f64, most: u64) -> bool {
+    d.wall = wall
+    let wake = false
+    while d.late.len() > 0 && d.back.put(d.late[d.late.len() - 1]) {
+        d.late.truncate(d.late.len() - 1)
+        wake = true
+    }
+    for _ in 0..most {
+        if d.late.len() > 0 { break }
+        let handle = d.down.take()
+        if handle == 0 { break }
+        let .Some(e) = std.hot.try_box_take<Envelope<V>>(handle) else { continue }
+        d.take_in(mut e)
+        std.hot.box_put<Envelope<V>>(handle, move e)
+        if !d.back.put(handle) { d.late.push(handle) }
+        wake = true
+    }
+    if d.tell() { wake = true }
+    d.watched.clear()
+    d.send() || wake
+}
+/// Tells the other side what the UI wants, if that has changed. `turn` does it for the frame before; called once the screens are done, it is known a frame sooner. True if the other side should be woken.
+pub fn Desk.tell<V>(mut d: Desk<V>) -> bool {
+    if !d.moved && d.watched == d.told { return false }
+    d.moved = false
+    d.told.clear()
+    for w in d.watched { d.told.push(w) }
+    d.serial += 1
+    d.post()
+    true
+}
+
+fn Desk.post<V>(mut d: Desk<V>) {
+    let .Some(w) = std.hot.try_box_take<Wants>(d.wants.mine) else { return }
+    w.serial = d.serial
+    w.watched.clear()
+    for x in d.told { w.watched.push(x) }
+    w.openings.clear()
+    for o in d.openings { w.openings.push(o) }
+    w.asks.clear()
+    for a in d.asks { w.asks.push((a.0, a.1.clone())) }
+    w.fit = d.fit
+    w.w = d.view.0
+    w.h = d.view.1
+    std.hot.box_put<Wants>(d.wants.mine, move w)
+    d.wants.swap()
+}
+
+/// Sends all that was written since the last frame, as one: it is saved together or not at all. If there is no room, it goes with a later frame: none is refused.
+fn Desk.send<V>(mut d: Desk<V>) -> bool {
+    if d.later.len() == 0 { return false }
+    match std.hot.try_box_new_shared<Vec<Write>>(move std.mem.take<Vec<Write>>(mut d.later)) {
+        .Ok(handle) => { if !d.up.put(handle) { if std.hot.try_box_into_inner<Vec<Write>>(handle) is .Some(back) { d.later = back } } }
+        .Err(back) => d.later = back
+    }
+    true
+}
+
+fn Desk.take_in<V: std.Storable>(mut d: Desk<V>, mut e: Envelope<V>) {
+    if e.word == .Saved {
+        d.saved = std.num.max<u64>(d.saved, e.through)
+        d.stuck = .None
+        d.edits.retain { w => w.number > e.through }
+        return
+    }
+    if e.word is .Stuck(full) {
+        d.stuck = .Some(full)
+        return
+    }
+    let i = d.slot(e.key)
+    let key = e.key
+    d.woes.retain { w => w.0 != key }
+    match e.word {
+        .Same => { if i != std.u64.MAX { d.slots[i].fresh = e.fresh } }
+        .Not(why) => {
+            if d.woes.len() == 64 { d.woes.truncate(63) }
+            if why is .Some(t) { d.woes.push((e.key, t)) }
+        }
+        .Back => {
+            if i != std.u64.MAX {
+                e.goods = std.mem.take<Option<Goods<V>>>(mut d.slots[i].goods)
+                d.slots[i].key = 0
+            }
+        }
+        .Here => {
+            // there is room: the rules' holds are checked when a bank is opened
+            let to = if i != std.u64.MAX { i } else { d.slot(0) }
+            if to == std.u64.MAX { return }
+            d.slots[to].key = e.key
+            d.slots[to].fresh = e.fresh
+            let was = std.mem.take<Option<Goods<V>>>(mut d.slots[to].goods)
+            if e.goods is .Some(.Rows(_)) { d.merge(mut e, mut was) } else { d.rebase(mut e, mut was) }
+            d.slots[to].goods = std.mem.take<Option<Goods<V>>>(mut e.goods)
+            e.goods = move was
+        }
+        .Saved | .Stuck(_) => {}
+    }
+}
+
+/// A page has come with the UI's writes up to `through` in it. Those made since are put in it, their bytes moved from the page it replaces.
+fn Desk.rebase<V: std.Storable>(mut d: Desk<V>, mut e: Envelope<V>, mut was: Option<Goods<V>>) {
+    let (key, through) = (e.key, e.through)
+    d.owed.retain { o => o.key != key || o.number > through }
+    let n = d.owed.len()
+    if n == 0 || !(e.goods is .Some(.Records(_))) { return }
+    let page = records_of(std.mem.take<Option<Goods<V>>>(mut e.goods))
+    let old = records_of(std.mem.take<Option<Goods<V>>>(mut was))
+    for i in 0..n {
+        let o = d.owed[i]
+        // of several changes to one record the last speaks for all
+        let last = o.key == e.key
+        for j in i + 1..n { if d.owed[j].key == o.key && d.owed[j].id == o.id { last = false } }
+        let (at, there) = old.place(o.id)
+        if last && o.gone { page.set(o.id, .None) } else if last && there { page.set(o.id, .Some(std.mem.take<Vec<u8>>(mut old.records[at].body))) }
+    }
+    e.goods = .Some(.Records(move page))
+    was = .Some(.Records(move old))
+}
+
+/// Ends the UI's side. The other is ended after it.
+pub fn Desk.close<V: std.Portable + std.Storable>(move d: Desk<V>) {
+    let Desk { down, back, up, wants, late, .. } = move d
+    for h in late { let _ = std.hot.try_box_drop<Envelope<V>>(h) }
+    down.close()
+    back.close()
+    up.close()
+    wants.close()
+}
+/// Frees what lies between, once the desk is closed.
+pub fn Till.close<V: std.Portable + std.Storable>(move t: Till<V>) {
+    let Till { down, back, up, wants, .. } = move t
+    for h in down.left() { let _ = std.hot.try_box_drop<Envelope<V>>(h) }
+    for h in back.left() { let _ = std.hot.try_box_drop<Envelope<V>>(h) }
+    for h in up.left() { let _ = std.hot.try_box_drop<Vec<Write>>(h) }
+    down.close()
+    back.close()
+    up.close()
+    let last = wants.swap_out()
+    let _ = std.hot.try_box_drop<Wants>(last)
+    wants.close()
+}

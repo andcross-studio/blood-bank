@@ -1,0 +1,29 @@
+/// The guesser: which of the things that could be opened from here are worth making ready before anyone touches them. Without it everything works, only later.
+///
+/// A guess at one of 200 costs 200 times its size for each time it is right. So a thing is guessed at if its size times how many of its kind are in view is within the
+/// budget: a dozen small rows are, the 200 words of a page aren't, and a touch catches the one.
+namespace bank.guesser
+
+/// The most bytes a right guess may cost, and the most that may be fetched on the guesses that stand. Set by `opening_tests.blood`.
+pub const BUDGET: u64 = 65536
+/// What an answer is thought to weigh until one of its kind has come.
+pub const UNKNOWN: u64 = 4096
+
+/// The keys worth having, into `out`, the likeliest first: what a pointer or the focus is near, then of what is in view that of which there are fewest.
+pub fn guess(w: bank.Wants, sizes: [u64], budget: u64, mut out: Vec<u64>) {
+    let count: Vec<u64> = [0u64 for _ in sizes]
+    for o in w.openings { if seen(w, o) { count[o.key.collection.to_u64()] += 1 } }
+    let scored: Vec<(u64, u64)> = []
+    for i in 0..w.openings.len() {
+        let o = w.openings[i]
+        if o.touch == .Down || !seen(w, o) { continue }
+        let c = o.key.collection.to_u64()
+        let among = if o.touch == .Near { 1 } else { count[c] }
+        if among * sizes[c] <= budget { scored.push((among, i)) }
+    }
+    scored.sort_by { (a: (u64, u64), b: (u64, u64)) -> std.Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    for s in scored { out.push(w.openings[s.1].key.word()) }
+}
+
+/// In view, or within half a view of it.
+fn seen(w: bank.Wants, o: bank.Opening) -> bool { o.x < w.w && o.x + o.w > 0.0 && o.y < w.h * 1.5 && o.y + o.h > w.h * -0.5 }

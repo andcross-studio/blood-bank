@@ -1,0 +1,381 @@
+/// The whole bank in a made-up world: a UI that wanders, touches and writes; a network that is slow, fails, repeats itself and answers out of order; an engine that refuses and is
+/// killed; a clock that is set back. One seed is one world, the same every time.
+namespace bank.proof
+
+/// How this world's engine can be hurt: by a number drawn, or not at all with 0.
+service Harm { fn harm(n: u64); }
+layer DiskHarm: Harm needs { std.sim.Disk } { fn harm(n: u64) { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n % 400, space: if n % 2 == 0 { 0 } else { 3000 } }) } }
+layer MemoryHarm(m: view Shared<Mutex<Memory>>): Harm {
+    fn harm(n: u64) { Shared.with_mutex(m) { mut x =>
+        x.odds = n % 7
+        x.chance = n
+    } }
+}
+
+@derive(Copy, Eq)
+enum Called { Ask { ticket: u32, key: u64, tag: u64 }, Cancel { ticket: u32 } }
+service Calls {
+    fn note(c: Called);
+    fn all() -> Vec<Called>;
+}
+layer Noted(): Calls {
+    let said: Shared<Mutex<Vec<Called>>> = Shared.new_mutex<Vec<Called>>([])
+    fn note(c: Called) { Shared.with_mutex(said) { mut v => v.push(c) } }
+    fn all() -> Vec<Called> { Shared.with_mutex(said) { mut v => std.mem.take<Vec<Called>>(mut v) } }
+}
+layer Line: bank.Wire needs { Calls } {
+    fn ask(ticket: u32, key: bank.Key, tag: [u8]) { Calls.note(.Ask { ticket, key: key.word(), tag: if tag.len() == 8 { std.bytes.load_u64_le(tag, 0) } else { 0 } }) }
+    fn cancel(ticket: u32) { Calls.note(.Cancel { ticket }) }
+}
+
+/// What `prepare` makes: which section, and which of its versions.
+struct Made { word: u64, version: u64 }
+fn words(a: [u64]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for x in a { b.push_u64_le(x) }
+    std.bytes.Bytes.into_vec(move b)
+}
+fn prepare(k: bank.Key, data: [u8]) -> Option<Made> {
+    if data.len() < 16 || std.bytes.load_u64_le(data, 0) != k.word() { return .None }
+    .Some(Made { word: k.word(), version: std.bytes.load_u64_le(data, 8) })
+}
+/// Whose section is shown for a key, old or new.
+fn made(d: bank.Desk<Made>, k: bank.Key) -> Option<u64> { match d.read(k) { .Here(m) | .Old(m) => .Some(m.word), .Not(_) => .None } }
+
+@derive(Copy)
+struct Flight { ticket: u32, key: u64, tag: u64, at: f64 }
+/// A change the UI made; `value` 0 removes the record.
+@derive(Copy)
+struct Said { number: u64, key: u64, id: u64, value: u64 }
+
+const WEB: u32 = 0
+const STRICT: u32 = 1
+const NOTES: u32 = 2
+fn world_rules() -> Vec<bank.Rules> { [bank.Rules { hold: 6, room: 256 * 300 }, bank.Rules { hold: 2, flight: 1, guess: false }, bank.Rules { records: true, hold: 4 }] }
+/// Sections that don't exist.
+fn lost(k: bank.Key) -> bool { k.collection != NOTES && k.section % 13 == 12 }
+
+struct World {
+    flights: Vec<Flight> = [], version: u64 = 1, now: f64 = 0.0, wall: f64 = 1800000000.0
+    history: Vec<Said> = [], saved: u64 = 0, before: u64 = 0
+    /// Records changed while their page was in hand, and since: they must show.
+    sure: Set<u64> = Set.new<u64>()
+    kind: bool = false, barred: bool = false, at: [u64; 3] = [0, 0, 0], turns: u64 = 0
+}
+fn World.latest(w: World, key: u64, id: u64) -> u64 {
+    let v: u64 = 0
+    for h in w.history { if h.key == key && h.id == id { v = h.value } }
+    v
+}
+fn shown(p: bank.Page, id: u64) -> u64 {
+    if p.find(bank.Id { hi: 7, lo: id }) is .Some(r) { if r.body.len() == 8 { std.bytes.load_u64_le(r.body, 0) } else { std.u64.MAX } } else { 0 }
+}
+/// An assertion for where a `linear` value is open: it traps, so nothing need be closed.
+fn must(ok: bool) requires ok {}
+
+fn World.wire(mut w: World, mut c: bank.Clerk<Made>, mut t: std.Tape) needs { bank.Engine, Calls } {
+    for x in Calls.all() {
+        match x {
+            .Ask { ticket, key, tag } => {
+                let k = bank.Key.of(key)
+                let out: u64 = 0
+                for f in w.flights {
+                    // one thing is one request
+                    asked_once(f.key != key)
+                    if bank.Key.of(f.key).collection == k.collection { out += 1 }
+                }
+                within_its_flight(out < world_rules()[k.collection.to_u64()].flight)
+                w.flights.push(Flight { ticket, key, tag, at: w.now + 0.01 + t.pick(if w.kind { 5 } else { 90 }).to_f64() * 0.01 })
+            }
+            .Cancel { ticket } => w.flights.retain { f => f.ticket != ticket }
+        }
+    }
+    let now = w.now
+    let due: Vec<Flight> = [f for f in w.flights if f.at <= now]
+    w.flights.retain { f => f.at > now }
+    for f in due {
+        let dice = if w.kind { 9 } else { t.pick(10) }
+        // never answered at all, or answered twice
+        if dice == 0 { continue }
+        let keep = if t.pick(4) == 0 { 0.0 } else { 5.0 + t.pick(60).to_f64() }
+        for _ in 0..if dice == 1 { 2u64 } else { 1u64 } {
+            c.answer(if lost(bank.Key.of(f.key)) { bank.Answer { ticket: f.ticket, reply: .Gone } } else if dice == 2 { bank.Answer { ticket: f.ticket, reply: .Failed, wait: t.pick(3).to_f64() } } else if dice == 3 {
+                bank.Answer { ticket: f.ticket, reply: .Offline }
+            } else if dice == 4 { bank.Answer { ticket: f.ticket, reply: .Came, keep: 9.0, bytes: [1, 2, 3] } } else if f.tag == w.version {
+                bank.Answer { ticket: f.ticket, reply: .Same, fresh: 12.0, keep }
+            } else { bank.Answer { ticket: f.ticket, reply: .Came, fresh: 12.0, keep, tag: words([w.version]), bytes: words([f.key, w.version]) } }, w.now, w.wall)
+        }
+    }
+}
+
+fn asked_once(ok: bool) requires ok {}
+fn within_its_flight(ok: bool) requires ok {}
+fn shows_its_own(ok: bool) requires ok {}
+fn shows_every_change(ok: bool) requires ok {}
+fn never_one_too_many(ok: bool) requires ok {}
+fn saved_only_rises(ok: bool) requires ok {}
+/// What must be true of what the UI sees, after every frame.
+fn World.look(mut w: World, d: bank.Desk<Made>) {
+    for c in 0..3u32 {
+        let n: u64 = 0
+        for s in 0..40u64 {
+            let k = bank.Key { collection: c, section: s }
+            if made(d, k) is .Some(word) {
+                n += 1
+                shows_its_own(word == k.word())
+            }
+            if d.records(k) is .Here(p) {
+                n += 1
+                must(c == NOTES)
+                for id in 0..5u64 { if w.sure.contains(k.word() * 8 + id) { shows_every_change(shown(p, id) == w.latest(k.word(), id)) } }
+            } else { for id in 0..5u64 { let _ = w.sure.remove(k.word() * 8 + id) } }
+        }
+        // never more than may be held, not for one frame
+        never_one_too_many(n <= world_rules()[c.to_u64()].hold)
+    }
+    saved_only_rises(d.saved() <= d.written() && d.saved() + w.before >= w.saved)
+    w.saved = d.saved() + w.before
+}
+
+/// After the power has gone: every write called saved is there, and nothing that was never written.
+fn World.recovered(mut w: World) needs { bank.Engine } fails { bank.Refused } {
+    let now: Vec<Said> = []
+    for s in 0..40u64 {
+        let key = bank.Key { collection: NOTES, section: s }.word()
+        let page = bank.Engine.records(bank.Key.of(key))?
+        for id in 0..5u64 {
+            let is = shown(page, id)
+            let should: u64 = 0
+            let later = false
+            for h in w.history {
+                if h.key != key || h.id != id { continue }
+                if h.number <= w.saved { should = h.value } else if h.value == is { later = true }
+            }
+            must(is == should || later)
+            if is != 0 { now.push(Said { number: w.saved, key, id, value: is }) }
+        }
+    }
+    w.history = move now
+}
+
+fn withdrawn_is_gone(ok: bool) requires ok {}
+fn nothing_piles_up(ok: bool) requires ok {}
+fn it_explains_itself(ok: bool) requires ok {}
+fn all_is_saved(ok: bool) requires ok {}
+fn gone_is_said(ok: bool) requires ok {}
+fn gone_is_not_shown(ok: bool) requires ok {}
+fn last_writes_show(ok: bool) requires ok {}
+fn records_have_come(ok: bool) requires ok {}
+fn sections_have_come(ok: bool) requires ok {}
+fn World.live(mut w: World, mut t: std.Tape, steps: u64, last: bool) needs { bank.Engine, Harm, Calls, bank.Wire } {
+    let (d, till) = bank.open<Made>()
+    let c = bank.Clerk.new<Made>(move till, world_rules())
+    let value = w.history.len() * 1000 + (w.now * 100.0).to_u64() * 100000 + 1
+    w.sure.clear()
+    w.before = w.saved
+    w.barred = false
+    let many: [u64; 3] = [0, 0, 0]
+    for step in 0..steps {
+        w.now += t.pick(12).to_f64() * 0.008
+        w.wall += 0.05
+        let settling = last && step * 2 > steps
+        if settling {
+            w.kind = true
+            Harm.harm(0)
+            w.now += 1.5
+            c.online()
+            if w.barred { c.rules_are(STRICT, world_rules()[1], w.wall) }
+            w.barred = false
+        } else {
+            match t.pick(20) {
+                0 | 1 | 2 | 3 | 4 => {
+                    let i = t.pick(3)
+                    w.at[i] = t.pick(36)
+                    // now and then a screen that is gone watches nothing
+                    many[i] = t.pick(5)
+                }
+                5 => w.version += 1
+                6 => w.wall -= t.pick(50).to_f64()
+                7 => c.online()
+                8 | 9 => Harm.harm(if t.bool() { 1 + t.pick(4000) } else { 0 })
+                10 | 11 | 12 | 13 => {
+                    // mostly where the reader is, as people do
+                    let k = bank.Key { collection: NOTES, section: if t.pick(4) > 0 { w.at[2] + t.pick(2) } else { t.pick(40) } }
+                    let id = t.pick(5)
+                    value += 1
+                    let gone = t.pick(4) == 0
+                    let there = if d.records(k) is .Here(_) { true } else { false }
+                    let number = d.write(k, bank.Id { hi: 7, lo: id }, if gone { .None } else { .Some(words([value])) })
+                    w.history.push(Said { number: number + w.before, key: k.word(), id, value: if gone { 0 } else { value } })
+                    if there { let _ = w.sure.insert(k.word() * 8 + id) } else { let _ = w.sure.remove(k.word() * 8 + id) }
+                }
+                14 => {
+                    w.barred = !w.barred
+                    c.rules_are(STRICT, bank.Rules { until: if w.barred { 0.0 } else { bank.NEVER }, ..world_rules()[1] }, w.wall)
+                }
+                15 => c.budget = t.pick(3) * 30
+                _ => {}
+            }
+        }
+        // the UI, unless it is held up: it watches, some of it twice, and says what could be opened
+        if settling || t.pick(5) > 0 {
+            let _ = d.turn(w.wall, 1 + t.pick(4))
+            w.look(d)
+            for i in 0..3u64 { for j in 0..many[i] {
+                d.watch(bank.Key { collection: i.to_u32(), section: w.at[i] + j })
+                d.watch(bank.Key { collection: i.to_u32(), section: w.at[i] })
+            } }
+            let rows: Vec<bank.Opening> = []
+            for j in 0..4u64 { rows.push(bank.Opening { key: bank.Key { collection: WEB, section: w.at[1] / 3 + j }, x: 0.0, y: j.to_f32() * 50.0, w: 100.0, h: 50.0, touch: if j == step / 9 % 7 { .Down } else { .None } }) }
+            d.openings(rows, 100.0, 120.0)
+        }
+        if settling || t.pick(5) > 0 {
+            w.wire(mut c, mut t)
+            for _ in 0..if settling { 30 } else { 1 + t.pick(3) } {
+                w.turns += 1
+                if c.turn(w.now, w.wall, prepare).due > w.now { break }
+            }
+        }
+        if w.barred { for x in c.come { withdrawn_is_gone(bank.Key.of(x.word).collection != STRICT) } }
+        nothing_piles_up(c.come.len() <= 64 && c.late.len() <= 16 && c.told.len() <= 64 && c.hands.len() <= 12 && c.fetcher.woes.len() <= 64)
+        for s in 0..3u64 { it_explains_itself(c.explain(bank.Key { collection: s.to_u32(), section: w.at[s] }, w.now, w.wall).len() > 10) }
+    }
+    if last {
+        // left in peace: everything watched is here, or known not to exist, and everything written is safe
+        all_is_saved(d.saved() == d.written() && c.settled())
+        for i in 0..3u64 {
+            for j in 0..std.num.min<u64>(many[i], world_rules()[i].hold) {
+                let k = bank.Key { collection: i.to_u32(), section: w.at[i] + j }
+                if lost(k) { if d.read(k) is .Not(a) { gone_is_said(a.why() is .Some(.Gone)) } else { gone_is_not_shown(false) } } else if i == 2 {
+                    if d.records(k) is .Here(p) { for id in 0..5u64 { last_writes_show(shown(p, id) == w.latest(k.word(), id)) } } else { records_have_come(false) }
+                } else { sections_have_come(made(d, k) is .Some(_)) }
+            }
+        }
+    }
+    w.flights.clear()
+    let _ = Calls.all()
+    d.close()
+    c.close()
+}
+
+test "in any world the UI sees only what is right, and no saved write is ever lost" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let w = World {}
+    let lives = 1 + t.pick(3)
+    if seed % 2 == 0 {
+        provide { std.sim.SimDisk, std.sys.SimFs, Noted, Line, DiskHarm } {
+            for life in 0..lives {
+                let steps = 80 + t.pick(120)
+                provide { bank.files.Files("/bank") } { w.live(mut t, steps, life + 1 == lives) }
+                Harm.harm(0)
+                std.sim.Disk.crash(seed * 31 + life)
+                provide { bank.files.Files("/bank") } { w.recovered()? }
+            }
+        }
+    } else {
+        let m = memory()
+        provide { Noted, Line, MemoryHarm(m), InMemory(m) } {
+            for life in 0..lives {
+                let steps = 80 + t.pick(120)
+                w.live(mut t, steps, life + 1 == lives)
+                Harm.harm(0)
+                w.recovered() catch { bank.Refused { .. } => must(false) }
+            }
+        }
+        Shared.release_mutex(move m)
+    }
+    assert w.turns > 0
+}
+
+/// The network's own machine: random wants and answers, no disk.
+test "the fetcher asks once, for what is wanted, within its limits, touches first, and gets there" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let flight = 1 + t.pick(3)
+    let rules = [bank.Rules { flight }]
+    let f = bank.fetcher.Fetcher {}
+    let out: Vec<(u32, u64)> = []
+    let here: Set<u64> = Set.new<u64>()
+    let wants: Vec<bank.fetcher.Want> = []
+    let now = 0.0
+    for step in 0..400u64 {
+        now += t.pick(20).to_f64() * 0.01
+        let calm = step > 250
+        if calm { now += 1.0 }
+        if !calm && t.pick(6) == 0 {
+            wants.clear()
+            let at = t.pick(20)
+            for i in 0..t.pick(6) { wants.push(bank.fetcher.Want { word: bank.Key { collection: 0, section: at + i }.word(), why: if i == 0 { .Touched } else if i < 3 { .Watched } else { .Guessed }, since: now }) }
+        }
+        wants.retain { w => !here.contains(w.word) }
+        let acts: Vec<bank.fetcher.Act> = []
+        let due = f.step(wants, rules, now, mut acts)
+        assert due > now
+        for a in acts {
+            match a {
+                .Ask { word, ticket } => {
+                    for o in out { assert o.1 != word }
+                    out.push((ticket, word))
+                    assert out.len() <= flight && bank.fetcher.find(wants, word) is .Some(_)
+                }
+                .Cancel { ticket } => out.retain { o => o.0 != ticket }
+            }
+        }
+        // no guess is out while something surer waits for a place
+        if out.len() == flight {
+            let waits = false
+            let guess = false
+            for w in wants {
+                let asked = false
+                for o in out { if o.1 == w.word { asked = true } }
+                if asked && w.why == .Guessed { guess = true }
+                if !asked && w.why == .Touched && f.woe(w.word) is .None { waits = true }
+            }
+            assert !(waits && guess)
+        }
+        if out.len() > 0 && t.pick(3) > 0 {
+            let o = out[t.pick(out.len())]
+            out.retain { x => x.0 != o.0 }
+            assert f.answered(o.0) == .Some(o.1) && f.answered(o.0) == .None
+            if calm || t.bool() { let _ = here.insert(o.1) } else { f.fret(o.1, .Failed, 0.0, now) }
+        }
+    }
+    assert wants.len() == 0
+}
+
+/// A frame, its allocations counted.
+@budget(max_heap_allocs: 0)
+fn frame(mut d: bank.Desk<Vec<u64>>, i: u64, rows: [bank.Opening]) -> u64 {
+    let _ = d.turn(1.0, 4)
+    let n: u64 = 0
+    for j in 0..3u64 {
+        let k = bank.Key { collection: 0, section: i / 10 + j }
+        d.watch(k)
+        if d.read(k) is .Here(v) { n += v.len() }
+    }
+    d.openings(rows, 100.0, 100.0)
+    n
+}
+test "a frame allocates nothing, whatever lands in it" {
+    let (d, till) = bank.open<Vec<u64>>()
+    let n: u64 = 0
+    let rows: Vec<bank.Opening> = []
+    for j in 0..200u64 { rows.push(bank.Opening { key: bank.Key { collection: 0, section: j }, x: 0.0, y: j.to_f32(), w: 9.0, h: 1.0, touch: .None }) }
+    for i in 0..200u64 {
+        for j in 0..3u64 {
+            let back = i % 7 == 6
+            let h = std.hot.box_new_shared<bank.Envelope<Vec<u64>>>(bank.Envelope<Vec<u64>> { word: if back { .Back } else { .Here }, key: bank.Key { collection: 0, section: (i + j) % 22 }.word(), fresh: 9.0, through: 0, goods: if back { .None } else { .Some(.Made([1, 2, 3])) } })
+            if !till.down.put(h) { let _ = std.hot.try_box_drop<bank.Envelope<Vec<u64>>>(h) }
+        }
+        rows[i].y = 5.0
+        n += frame(mut d, i, rows)
+        till.wants.swap()
+        loop {
+            let h = till.back.take()
+            if h == 0 { break }
+            let _ = std.hot.try_box_drop<bank.Envelope<Vec<u64>>>(h)
+        }
+    }
+    d.close()
+    till.close()
+    assert n > 0
+}

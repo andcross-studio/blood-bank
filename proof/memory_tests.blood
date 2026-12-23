@@ -1,0 +1,20 @@
+/// The engine of memory put through the promises. That of files has its own tests, beside it.
+namespace bank.proof
+
+test "memory keeps the promises, however often it refuses" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let m = memory()
+    let b = Book {}
+    let ok = true
+    for _ in 0..4u64 {
+        Shared.with_mutex(m) { mut x =>
+            x.odds = t.pick(6)
+            x.chance = t.pick(1000000)
+        }
+        provide { InMemory(m) } { ok = ok && b.live(mut t, 60) }
+        Shared.with_mutex(m) { mut x => x.odds = 0 }
+        provide { InMemory(m) } { ok = ok && (b.after() catch { bank.Refused { .. } => false }) }
+    }
+    Shared.release_mutex(move m)
+    assert ok
+}

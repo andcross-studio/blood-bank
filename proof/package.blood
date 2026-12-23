@@ -1,0 +1,2 @@
+/// `bank.proof`: what any engine must pass, and the smallest engine, in memory. The bank's own tests are here too, run on both.
+Package { name: "bank.proof", src: ".", caps: [], test_caps: [.Fs, .Stdio], deps: [Dep { name: "bank" }], test_deps: [Dep { name: "bank.files", caps: [.Fs] }] }
