@@ -105,7 +105,7 @@ Each is a test that runs from a seed, and the same seed is the same run.
 
 ## If you hold it wrong
 
-- **`bank.files` makes one folder, `bank.files`, in the folder you give it,** and never reads, writes, renames or removes anything beside it, whatever is there. Don't keep files of your own in that one.
+- **`bank.files` makes one folder, also called `bank.files`, in the folder you give it,** and never reads, writes, renames or removes anything beside it, whatever is there. Don't keep files of your own in that one.
 - **Withdrawing a collection deletes its fetched answers, at once.** Never records, and never another collection's. A new number for a collection doesn't move what was kept under the old one.
 - **Two programs on one folder isn't supported.** The second to save is refused, and says so (`stuck()`), rather than writing over the first. It is a check, not a lock: two saves at the very same moment can still lose one.
 
@@ -119,7 +119,7 @@ Each is a test that runs from a seed, and the same seed is the same run.
 - **One changed bit can cost the record it is in.** The damaged file is set aside whole, and there is no second copy.
 - **Room is limited:** all the collections' `hold`s together may not pass 128. A rule covers a whole collection, never a part of one.
 - **An answer isn't always kept at once:** it waits until all that is wanted has come, or more than four wait. Killed before that, those are fetched again.
-- **One process to a folder.** A second one's save is refused, but by a check and not a lock: two saves at the very same moment can still lose one.
+- **The thread that answers also does the saving,** so an answer can wait for a slow drive: 1.2 seconds, once, on a busy shared Linux machine that saved every half second. Saving is to get a thread of its own.
 - **`blood lint` gives one warning,** for a failure that is passed over on purpose when a damaged journal can't be rewritten at once: the next save does it.
 - We have compared its speed with nothing, so we claim none.
 
