@@ -48,9 +48,9 @@ It draws no window: it prints each frame that differs from the one before. On a 
 ## Add it to your project
 
 ```sh
-blood pkg add github:andcross-studio/blood-bank@v0.1.0 --path bank                                              # the store: it touches nothing by itself
-blood pkg add github:andcross-studio/blood-bank@v0.1.0 --path files --name bank.files --caps Fs                 # plain files to keep things in
-blood pkg add github:andcross-studio/blood-bank@v0.1.0 --path rig --name bank.rig --caps Net,Clock,Scheduler    # threads and local HTTP, to try it with
+blood pkg add github:andcross-studio/blood-bank@v0.1.1 --path bank                                              # the store: it touches nothing by itself
+blood pkg add github:andcross-studio/blood-bank@v0.1.1 --path files --name bank.files --caps Fs                 # plain files to keep things in
+blood pkg add github:andcross-studio/blood-bank@v0.1.1 --path rig --name bank.rig --caps Net,Clock,Scheduler    # threads and local HTTP, to try it with
 ```
 
 ## The four things a screen meets
@@ -122,7 +122,6 @@ Each is a test that runs from a seed, and the same seed is the same run.
 - **Room is limited:** all the collections' `hold`s together may not pass 128. A rule covers a whole collection, never a part of one.
 - **An answer isn't always kept at once:** it waits until all that is wanted has come, or more than four wait. Killed before that, those are fetched again.
 - **The thread that answers also does the saving,** so an answer can wait for a slow drive: 1.2 seconds, once, on a busy shared Linux machine that saved every half second. Saving is to get a thread of its own.
-- **`blood lint` gives one warning,** for a failure that is passed over on purpose when a damaged journal can't be rewritten at once: the next save does it.
 - We have compared its speed with nothing, so we claim none.
 
 ## How well it guesses

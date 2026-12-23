@@ -156,6 +156,7 @@ test "a device that is full is told apart from one that fails" {
     }
 }
 
+@derive(Copy)
 struct Nothing { n: u64 }
 layer Nobody: bank.Wire {
     fn ask(_ticket: u32, _key: bank.Key, _tag: [u8]) {}

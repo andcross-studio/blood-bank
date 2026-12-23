@@ -29,6 +29,7 @@ layer Line: bank.Wire needs { Calls } {
 }
 
 /// What `prepare` makes: which section, and which of its versions.
+@derive(Copy)
 struct Made { word: u64, version: u64 }
 fn words(a: [u64]) -> Vec<u8> {
     let b = std.bytes.Bytes.new()

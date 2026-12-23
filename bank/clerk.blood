@@ -459,7 +459,7 @@ pub fn Clerk.online<V>(mut c: Clerk<V>) { c.fetcher.online() }
 /// The device's files can be read again, as after its first unlock: what the engine refused is tried now, not when its pause is over.
 pub fn Clerk.unlocked<V>(mut c: Clerk<V>) {
     c.again = 0.0
-    for i in 0..c.needs.len() { c.needs[i].looked = false }
+    for n in mut c.needs { n.looked = false }
 }
 
 /// The engine has something new of a collection. What is wanted and isn't here is looked for again; what the UI has goes once nobody wants it, and the next opening finds the new.

@@ -192,7 +192,7 @@ fn State.ready(mut s: State) needs { std.sys.Fs } fails { bank.Refused } {
                 fail e
             } }
             // and what was whole takes its place, so that it is found once. If it can't now, the next save does it
-            s.rewrite(std.bytes.Bytes.new()) catch { bank.Refused { .. } => {} }
+            s.rewrite(std.bytes.Bytes.new()) catch { bank.Refused { .. } => s.suspect = true }
         }
     }
     s.open = true
