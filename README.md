@@ -5,7 +5,7 @@
 A data store for apps. Written in [Blood](https://blood-lang.org), for apps written in Blood. A screen never makes a request, opens a file or waits: it reads what is there and draws it. Another thread fetches, keeps, prepares and saves, and
 gets ready what is likely to be opened next. (Nothing to do with hospitals, or with the event bus called bloodbank.)
 
-> **This is early, and so is Blood**, which is before its 1.0 and changes without warning. It has been tried on Linux and macOS only, never in a published app, and its names will still change. It is written for Blood 0.0.20.
+> **This is early, and so is Blood**, which is before its 1.0 and changes without warning. It has been tried in few places, never in a published app, and its names will still change. It is written for Blood 0.0.20.
 
 ## A list, what its rows open, and a saved note
 
@@ -113,15 +113,21 @@ Each is a test that runs from a seed, and the same seed is the same run.
 
 ## What it doesn't do yet
 
-- **It has never run on a phone, a Mac's screen or Windows**, nor in a browser. Its tests run on Linux and macOS.
+- **It has been tried in few places.** Its tests run on Linux and macOS. On an iPhone it has had one short trial, of an earlier version: 200 records saved and read again. It has never run on Windows, or in a browser with more than one thread.
 - **It isn't a sync engine.** Nothing is sent to a server, merged between devices or encrypted, and there are no queries or joins.
 - **A write is only in memory until `saved` reaches the number `write` gave:** a few milliseconds, or half a second while changes keep coming. An app about to be stopped sets the clerk's `pace` to 0 and waits for that.
 - **"The power goes" is Blood's simulated disk.** Nobody pulled a plug, and a drive that lies about flushing can't be helped.
-- **On a disk that is nearly full**, one big write holds back the others that wait with it.
+- **On a disk that is nearly full,** one big change can hold back the small ones that wait with it. They show, but are lost if the program closes before there is room.
+- **After the disk was full, it can take up to 32 seconds to try again,** unless you call `unlocked()`.
 - **One changed bit can cost the record it is in.** The damaged file is set aside whole, and there is no second copy.
 - **Room is limited:** all the collections' `hold`s together may not pass 128. A rule covers a whole collection, never a part of one.
+- **A list's counts can be one too many** for a frame or two, after a change to a row outside the window.
+- **There is no way only to hide a collection.** Withdrawing it deletes its fetched answers at once.
+- **`bank.rig` makes only two requests at once,** whatever the rules allow. It's for trials.
 - **An answer isn't always kept at once:** it waits until all that is wanted has come, or more than four wait. Killed before that, those are fetched again.
-- **The thread that answers also does the saving,** so an answer can wait for a slow drive: 1.2 seconds, once, on a busy shared Linux machine that saved every half second. Saving is to get a thread of its own.
+- **A slow drive holds everything up.** One thread both saves and answers, so no new page or row comes while a save waits for the drive. What is on the screen stays, and scrolling goes on. While something was being saved, new rows of a list took up to
+  1.2 seconds to come, on a busy shared Linux machine with a slow drive; with nothing being saved, about 8 milliseconds. We measured that with a program that isn't in this repository, so you can't repeat it from here.
+- **After a very large save, small ones are slow for a while,** until the journal has been folded. They are safe, but `saved` is told late.
 - We have compared its speed with nothing, so we claim none.
 
 ## How well it guesses
