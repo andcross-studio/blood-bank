@@ -1,5 +1,7 @@
 # Blood Bank
 
+[![BloodPkg](https://bloodpkg.org/badge/andcross-studio/blood-bank.svg)](https://bloodpkg.org/pkg/andcross-studio/blood-bank/)
+
 ![Blood Bank: a data store for apps written in the Blood programming language. Quit, run it again, and the note is still there.](art/blood-bank.png)
 
 A data store for apps. Written in [Blood](https://blood-lang.org), for apps written in Blood. A screen never makes a request, opens a file or waits: it reads what is there and draws it. Another thread fetches, keeps, prepares and saves, and
