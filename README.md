@@ -37,7 +37,7 @@ fn plant(mut d: bank.Desk<Text>, mut ui: Ui, n: u64) {
 That is both screens of [`example/garden.blood`](example/garden.blood). To run it, with [Blood 0.0.20](https://github.com/anomalyco/blood#get-started) and Clang 16 or later:
 
 ```sh
-git clone https://github.com/andcross-studio/blood-bank && cd blood-bank
+git clone https://github.com/future-church-company/blood-bank && cd blood-bank
 blood build garden.main -o garden
 ./garden     # pages come from a slow made-up API that the program serves itself
 ./garden     # now from the device, and your note is still there
@@ -48,9 +48,9 @@ It draws no window: it prints each frame that differs from the one before. On a 
 ## Add it to your project
 
 ```sh
-blood pkg add github:andcross-studio/blood-bank@v0.1.1 --path bank                                              # the store: it touches nothing by itself
-blood pkg add github:andcross-studio/blood-bank@v0.1.1 --path files --name bank.files --caps Fs                 # plain files to keep things in
-blood pkg add github:andcross-studio/blood-bank@v0.1.1 --path rig --name bank.rig --caps Net,Clock,Scheduler    # threads and local HTTP, to try it with
+blood pkg add github:future-church-company/blood-bank@v0.1.1 --path bank                                              # the store: it touches nothing by itself
+blood pkg add github:future-church-company/blood-bank@v0.1.1 --path files --name bank.files --caps Fs                 # plain files to keep things in
+blood pkg add github:future-church-company/blood-bank@v0.1.1 --path rig --name bank.rig --caps Net,Clock,Scheduler    # threads and local HTTP, to try it with
 ```
 
 ## The four things a screen meets
