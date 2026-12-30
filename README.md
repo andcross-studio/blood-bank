@@ -43,7 +43,7 @@ blood build garden.main -o garden
 ./garden     # now from the device, and your note is still there
 ```
 
-It draws no window: it prints each frame that differs from the one before. On a slow or busy machine the program can end before a page or a note has come; it's there the next time. `./test.sh` runs every test, and this example twice.
+It draws no window: it prints each frame that differs from the one before. On a slow or busy machine the program can end before a page or a note has come; it's there the next time. `./test.sh` runs every test (run it before you merge), and this example twice.
 
 ## Add it to your project
 
