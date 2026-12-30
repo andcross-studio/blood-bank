@@ -4,8 +4,7 @@
 - Before you send a change:
 
   ```sh
-  blood check && blood lint
-  blood test --engine native --release                  # worlds, crashes and damage, from seeds
+  ./test.sh                                             # everything: worlds, crashes and damage from seeds, the example, the linter
   blood test --engine native --release -k "a frame allocates"
   ```
 
